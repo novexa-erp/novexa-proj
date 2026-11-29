@@ -623,9 +623,9 @@ function ProductCard({ product, locations = [], onEdit, onDelete, canEdit, canDe
               {variantTypeInfo.label}
             </span>
           </div>
-          <h3 className="text-white font-bold text-base line-clamp-1 group-hover:text-amber-400 transition-colors">
+          <h5 className="text-white font-bold text-base group-hover:text-amber-400 transition-colors break-words">
             {product.name}
-          </h3>
+          </h5>
           {/* Staff Created By Badge */}
           {product.createdByRole && product.createdByRole !== "admin" && product.createdByName && (
             <span className="text-[9px] font-semibold px-1.5 py-0.5 rounded-md whitespace-nowrap inline-block mt-1" 
@@ -786,11 +786,15 @@ function AddProductModal({ product, locations = [], onSave, onClose, isStaff, st
   const hasVariants = formData.variantType !== "none";
 
   // ── Size Range state ─────────────────────────────────────────────────────────
-  const [srFrom,  setSrFrom]  = useState("28");
-  const [srTo,    setSrTo]    = useState("46");
-  const [srStep,  setSrStep]  = useState("2");
-  const [srPrice, setSrPrice] = useState("");
-  const [srCost,  setSrCost]  = useState("");
+  const [srFrom,      setSrFrom]      = useState("28");
+  const [srTo,        setSrTo]        = useState("46");
+  const [srStep,      setSrStep]      = useState("2");
+  const [srPrice,     setSrPrice]     = useState("");
+  const [srCost,      setSrCost]      = useState("");
+  const [srAskColors, setSrAskColors] = useState(false);  // "Colors chahiye?" toggle
+  const [srColors,    setSrColors]    = useState([]);     // array of color strings e.g. ["Skin","Black"]
+  const [srColorInput,setSrColorInput]= useState("");     // current input box value
+  const [srAddColorInputs, setSrAddColorInputs] = useState({}); // per-size inline add: { "30": "Pink", "32": "" }
 
   function generateSizeRange() {
     const from = parseInt(srFrom);
@@ -801,9 +805,34 @@ function AddProductModal({ product, locations = [], onSave, onClose, isStaff, st
     if (isNaN(from) || isNaN(to) || from >= to) {
       alert("Please enter valid From/To sizes"); return;
     }
+
+    // ── Color mode: generate size × color sub-variants ───────────────────────
+    if (srAskColors && srColors.length > 0) {
+      const generated = [];
+      for (let s = from; s <= to; s += step) {
+        for (const color of srColors) {
+          const lbl = `${s} - ${color}`;
+          if (!formData.variants.find(v => v.label === lbl)) {
+            generated.push({
+              label:       lbl,
+              _sizeLabel:  String(s),
+              _colorLabel: color,
+              costPrice:   cp,
+              sellingPrice: sp,
+              price:       sp,
+              stock:       "0",
+            });
+          }
+        }
+      }
+      if (generated.length === 0) { alert("All size-color combinations already added"); return; }
+      setFormData(f => ({ ...f, variants: [...f.variants, ...generated] }));
+      return;
+    }
+
+    // ── No colors: original behavior ─────────────────────────────────────────
     const generated = [];
     for (let s = from; s <= to; s += step) {
-      // Only add if not already in variants
       const lbl = String(s);
       if (!formData.variants.find(v => v.label === lbl)) {
         generated.push({ label: lbl, costPrice: cp, sellingPrice: sp, price: sp, stock: "0" });
@@ -1233,10 +1262,120 @@ function AddProductModal({ product, locations = [], onSave, onClose, isStaff, st
                     </div>
                     <p className="text-[10px] text-gray-600">Price baad mein har size pe alag bhi set kar sakte ho.</p>
 
+                    {/* ── Colors toggle ─────────────────────────────────── */}
+                    <div className="rounded-xl overflow-hidden" style={{ border: "1px solid rgba(168,85,247,0.3)", background: "rgba(168,85,247,0.04)" }}>
+                      {/* Toggle row */}
+                      <button
+                        type="button"
+                        onClick={() => { setSrAskColors(v => !v); if (srAskColors) setSrColors([]); }}
+                        className="w-full flex items-center justify-between px-4 py-3 transition-all"
+                        style={{ background: srAskColors ? "rgba(168,85,247,0.12)" : "transparent" }}>
+                        <div className="flex items-center gap-2">
+                          <span className="text-base">🎨</span>
+                          <div className="text-left">
+                            <p className="text-[11px] font-bold" style={{ color: srAskColors ? "#c084fc" : "#9ca3af" }}>
+                              Har size ke saath colors chahiye?
+                            </p>
+                            <p className="text-[9px] text-gray-600">e.g. Size 30 → Skin, Black alag-alag stock</p>
+                          </div>
+                        </div>
+                        {/* Toggle pill */}
+                        <div className="relative w-10 h-5 rounded-full flex-shrink-0 transition-all duration-300"
+                          style={{ background: srAskColors ? "linear-gradient(135deg,#a855f7,#7c3aed)" : "rgba(255,255,255,0.1)" }}>
+                          <div className="absolute top-0.5 w-4 h-4 rounded-full bg-white shadow transition-all duration-300"
+                            style={{ left: srAskColors ? "1.4rem" : "0.125rem" }} />
+                        </div>
+                      </button>
+
+                      {/* Color input panel — only when toggle is ON */}
+                      {srAskColors && (
+                        <div className="px-4 pb-4 pt-2 flex flex-col gap-2.5"
+                          style={{ borderTop: "1px solid rgba(168,85,247,0.15)" }}>
+
+                          {/* Input + Add button */}
+                          <div className="flex gap-2">
+                            <input
+                              type="text"
+                              placeholder="Color name, e.g. Skin"
+                              value={srColorInput}
+                              onChange={e => setSrColorInput(e.target.value)}
+                              onKeyDown={e => {
+                                if (e.key === "Enter") {
+                                  e.preventDefault();
+                                  const c = srColorInput.trim();
+                                  if (c && !srColors.includes(c)) setSrColors(v => [...v, c]);
+                                  setSrColorInput("");
+                                }
+                              }}
+                              className="flex-1 px-3 py-2 rounded-lg text-sm text-white outline-none"
+                              style={{ background: "rgba(255,255,255,0.05)", border: "1.5px solid rgba(168,85,247,0.3)" }}
+                            />
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const c = srColorInput.trim();
+                                if (c && !srColors.includes(c)) setSrColors(v => [...v, c]);
+                                setSrColorInput("");
+                              }}
+                              className="px-4 py-2 rounded-lg text-xs font-bold transition-all hover:scale-105"
+                              style={{ background: "linear-gradient(135deg,#a855f7,#7c3aed)", color: "#fff" }}>
+                              + Add
+                            </button>
+                          </div>
+
+                          {/* Color chips */}
+                          {srColors.length > 0 && (
+                            <div className="flex flex-wrap gap-1.5">
+                              {srColors.map(c => (
+                                <span key={c} className="flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-semibold"
+                                  style={{ background: "rgba(168,85,247,0.15)", color: "#c084fc", border: "1px solid rgba(168,85,247,0.3)" }}>
+                                  🎨 {c}
+                                  <button type="button" onClick={() => setSrColors(v => v.filter(x => x !== c))}
+                                    className="text-purple-400 hover:text-red-400 font-bold ml-0.5 leading-none">×</button>
+                                </span>
+                              ))}
+                            </div>
+                          )}
+
+                          {srColors.length === 0 && (
+                            <p className="text-[10px] text-gray-600">Koi color add nahi kiya — pehle color add karo phir Generate karo.</p>
+                          )}
+
+                          {/* Preview of combinations */}
+                          {srColors.length > 0 && srFrom && srTo && parseInt(srFrom) < parseInt(srTo) && (
+                            <div className="p-2.5 rounded-lg" style={{ background: "rgba(168,85,247,0.06)", border: "1px solid rgba(168,85,247,0.15)" }}>
+                              <p className="text-[9px] font-bold uppercase tracking-widest mb-1.5" style={{ color: "#a78bfa" }}>
+                                Preview — jo variants banenge:
+                              </p>
+                              <div className="flex flex-wrap gap-1">
+                                {(() => {
+                                  const combos = [];
+                                  for (let s = parseInt(srFrom); s <= parseInt(srTo); s += parseInt(srStep) || 2) {
+                                    for (const c of srColors) combos.push(`${s} - ${c}`);
+                                  }
+                                  return combos.slice(0, 18).map(combo => (
+                                    <span key={combo} className="px-2 py-0.5 rounded text-[9px] font-medium"
+                                      style={{ background: "rgba(168,85,247,0.1)", color: "#c084fc", border: "1px solid rgba(168,85,247,0.2)" }}>
+                                      {combo}
+                                    </span>
+                                  ));
+                                })()}
+                                {(() => {
+                                  let total = 0;
+                                  for (let s = parseInt(srFrom); s <= parseInt(srTo); s += parseInt(srStep) || 2) total += srColors.length;
+                                  return total > 18 ? <span className="text-[9px] text-gray-600">+{total - 18} more…</span> : null;
+                                })()}
+                              </div>
+                            </div>
+                          )}
+                        </div>
+                      )}
+                    </div>
+
                     <button type="button" onClick={generateSizeRange}
                       className="w-full py-2.5 rounded-xl text-sm font-bold transition-all hover:scale-[1.02]"
                       style={{ background: "linear-gradient(135deg,#3b82f6,#2563eb)", color: "#fff" }}>
-                      ⚡ Generate Sizes ({srFrom}–{srTo} step {srStep})
+                      ⚡ Generate {srAskColors && srColors.length > 0 ? `${srColors.length} color${srColors.length > 1 ? "s" : ""} × ` : ""}Sizes ({srFrom}–{srTo} step {srStep})
                     </button>
                   </div>
                 </div>
@@ -1361,8 +1500,9 @@ function AddProductModal({ product, locations = [], onSave, onClose, isStaff, st
                   <input
                     type="number" inputMode="numeric"
                     placeholder="Stock"
+                    min="0"
                     value={newVariant.stock}
-                    onChange={e => setNewVariant(v => ({ ...v, stock: e.target.value }))}
+                    onChange={e => setNewVariant(v => ({ ...v, stock: String(Math.max(0, parseInt(e.target.value) || 0)) }))}
                     className="px-3 py-2 rounded-lg text-xs text-white outline-none"
                     style={{ background: "rgba(255,255,255,0.05)", border: "1px solid rgba(255,255,255,0.1)" }}
                   />
@@ -1382,48 +1522,192 @@ function AddProductModal({ product, locations = [], onSave, onClose, isStaff, st
                   {/* Size Range: compact grid view with inline stock editing */}
                   {formData.variantType === "size_range" ? (
                     <div>
-                      <p className="text-[10px] text-gray-500 mb-2 font-semibold uppercase tracking-widest">Har size ka stock alag set karo:</p>
-                      <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
-                        {formData.variants.map((variant, index) => (
-                          <div key={index} className="flex flex-col gap-1 p-2.5 rounded-xl"
-                            style={{ background: "rgba(59,130,246,0.08)", border: "1px solid rgba(59,130,246,0.2)" }}>
-                            <div className="flex items-center justify-between">
-                              <span className="text-white text-sm font-black">Size {variant.label}</span>
-                              <button type="button" onClick={() => removeVariant(index)}
-                                className="text-red-400 hover:text-red-300 text-xs">✕</button>
-                            </div>
-                            <input type="number" inputMode="numeric" placeholder="Stock"
-                              value={variant.stock}
-                              onChange={e => {
-                                const updated = [...formData.variants];
-                                updated[index] = { ...updated[index], stock: e.target.value };
-                                setFormData(f => ({ ...f, variants: updated }));
-                              }}
-                              className="w-full px-2 py-1.5 rounded-lg text-xs text-white outline-none text-center"
-                              style={{ background: "rgba(255,255,255,0.06)", border: "1px solid rgba(59,130,246,0.25)" }} />
-                            <div className="grid grid-cols-2 gap-1">
-                              <input type="number" inputMode="decimal" placeholder="Cost"
-                                value={variant.costPrice}
-                                onChange={e => {
-                                  const updated = [...formData.variants];
-                                  updated[index] = { ...updated[index], costPrice: e.target.value };
-                                  setFormData(f => ({ ...f, variants: updated }));
-                                }}
-                                className="w-full px-2 py-1 rounded-lg text-[10px] text-gray-300 outline-none text-center"
-                                style={{ background: "rgba(255,255,255,0.04)", border: "1px solid rgba(255,255,255,0.1)" }} />
-                              <input type="number" inputMode="decimal" placeholder="Price"
-                                value={variant.sellingPrice}
-                                onChange={e => {
-                                  const updated = [...formData.variants];
-                                  updated[index] = { ...updated[index], sellingPrice: e.target.value, price: e.target.value };
-                                  setFormData(f => ({ ...f, variants: updated }));
-                                }}
-                                className="w-full px-2 py-1 rounded-lg text-[10px] text-amber-400 outline-none text-center"
-                                style={{ background: "rgba(255,255,255,0.04)", border: "1px solid rgba(255,255,255,0.1)" }} />
-                            </div>
+                      {/* ── Color mode: group by size, show color sub-cards ── */}
+                      {formData.variants.some(v => v._sizeLabel) ? (() => {
+                        // Build ordered unique sizes
+                        const uniqueSizes = [];
+                        formData.variants.forEach(v => {
+                          if (v._sizeLabel && !uniqueSizes.includes(v._sizeLabel)) uniqueSizes.push(v._sizeLabel);
+                        });
+                        return (
+                          <div className="flex flex-col gap-3">
+                            <p className="text-[10px] text-gray-500 font-semibold uppercase tracking-widest">
+                              Har size ke har color ka stock alag set karo:
+                            </p>
+                            {uniqueSizes.map(size => {
+                              const colorVariants = formData.variants
+                                .map((v, i) => ({ ...v, _idx: i }))
+                                .filter(v => v._sizeLabel === size);
+                              return (
+                                <div key={size} className="rounded-xl overflow-hidden"
+                                  style={{ border: "1px solid rgba(59,130,246,0.25)", background: "rgba(59,130,246,0.04)" }}>
+                                  {/* Size header */}
+                                  <div className="flex items-center justify-between px-3 py-2"
+                                    style={{ background: "rgba(59,130,246,0.1)", borderBottom: "1px solid rgba(59,130,246,0.15)" }}>
+                                    <span className="text-white text-sm font-black">📐 Size {size}</span>
+                                    <span className="text-[9px] font-semibold uppercase tracking-widest"
+                                      style={{ color: "#93c5fd" }}>
+                                      {colorVariants.length} color{colorVariants.length !== 1 ? "s" : ""}
+                                    </span>
+                                  </div>
+                                  {/* Color sub-cards */}
+                                  <div className="p-2 grid grid-cols-2 sm:grid-cols-3 gap-2">
+                                    {colorVariants.map(variant => (
+                                      <div key={variant._idx} className="flex flex-col gap-1 p-2.5 rounded-xl"
+                                        style={{ background: "rgba(168,85,247,0.07)", border: "1px solid rgba(168,85,247,0.2)" }}>
+                                        {/* Color label + remove */}
+                                        <div className="flex items-center justify-between">
+                                          <span className="text-[11px] font-bold" style={{ color: "#c084fc" }}>
+                                            🎨 {variant._colorLabel}
+                                          </span>
+                                          <button type="button" onClick={() => removeVariant(variant._idx)}
+                                            className="text-red-400 hover:text-red-300 text-xs leading-none">✕</button>
+                                        </div>
+                                        {/* Stock */}
+                                        <input type="number" inputMode="numeric" placeholder="Stock"
+                                          min="0"
+                                          value={variant.stock}
+                                          onChange={e => {
+                                            const val = Math.max(0, parseInt(e.target.value) || 0);
+                                            const updated = [...formData.variants];
+                                            updated[variant._idx] = { ...updated[variant._idx], stock: String(val) };
+                                            setFormData(f => ({ ...f, variants: updated }));
+                                          }}
+                                          className="w-full px-2 py-1.5 rounded-lg text-xs text-white outline-none text-center font-bold"
+                                          style={{ background: "rgba(255,255,255,0.06)", border: "1px solid rgba(168,85,247,0.25)" }} />
+                                        {/* Cost / Price */}
+                                        <div className="grid grid-cols-2 gap-1">
+                                          <input type="number" inputMode="decimal" placeholder="Cost"
+                                            value={variant.costPrice}
+                                            onChange={e => {
+                                              const updated = [...formData.variants];
+                                              updated[variant._idx] = { ...updated[variant._idx], costPrice: e.target.value };
+                                              setFormData(f => ({ ...f, variants: updated }));
+                                            }}
+                                            className="w-full px-2 py-1 rounded-lg text-[10px] text-gray-300 outline-none text-center"
+                                            style={{ background: "rgba(255,255,255,0.04)", border: "1px solid rgba(255,255,255,0.1)" }} />
+                                          <input type="number" inputMode="decimal" placeholder="Price"
+                                            value={variant.sellingPrice}
+                                            onChange={e => {
+                                              const updated = [...formData.variants];
+                                              updated[variant._idx] = { ...updated[variant._idx], sellingPrice: e.target.value, price: e.target.value };
+                                              setFormData(f => ({ ...f, variants: updated }));
+                                            }}
+                                            className="w-full px-2 py-1 rounded-lg text-[10px] text-amber-400 outline-none text-center"
+                                            style={{ background: "rgba(255,255,255,0.04)", border: "1px solid rgba(255,255,255,0.1)" }} />
+                                        </div>
+                                      </div>
+                                    ))}
+
+                                    {/* ── Per-size Add Color card ── */}
+                                    {(() => {
+                                      const inputVal = srAddColorInputs[size] || "";
+                                      const isDupe = colorVariants.some(
+                                        v => (v._colorLabel || "").toLowerCase() === inputVal.trim().toLowerCase()
+                                      );
+                                      function commitColor() {
+                                        const c = inputVal.trim();
+                                        if (!c || isDupe) return;
+                                        // Grab price/cost from first color of this size as default
+                                        const ref = colorVariants[0];
+                                        const newVariant = {
+                                          label:        `${size} - ${c}`,
+                                          _sizeLabel:   size,
+                                          _colorLabel:  c,
+                                          costPrice:    ref?.costPrice || "",
+                                          sellingPrice: ref?.sellingPrice || ref?.price || "",
+                                          price:        ref?.sellingPrice || ref?.price || "",
+                                          stock:        "0",
+                                        };
+                                        setFormData(f => ({ ...f, variants: [...f.variants, newVariant] }));
+                                        setSrAddColorInputs(prev => ({ ...prev, [size]: "" }));
+                                      }
+                                      return (
+                                        <div className="flex flex-col gap-1.5 p-2.5 rounded-xl"
+                                          style={{ background: "rgba(168,85,247,0.04)", border: "1.5px dashed rgba(168,85,247,0.25)" }}>
+                                          <span className="text-[9px] font-bold uppercase tracking-widest" style={{ color: "#a78bfa" }}>
+                                            + Add Color
+                                          </span>
+                                          <input
+                                            type="text"
+                                            placeholder="e.g. Pink"
+                                            value={inputVal}
+                                            onChange={e => setSrAddColorInputs(prev => ({ ...prev, [size]: e.target.value }))}
+                                            onKeyDown={e => { if (e.key === "Enter") { e.preventDefault(); commitColor(); } }}
+                                            className="w-full px-2 py-1.5 rounded-lg text-xs text-white outline-none text-center"
+                                            style={{ background: "rgba(255,255,255,0.05)", border: `1px solid ${isDupe && inputVal ? "rgba(248,113,113,0.5)" : "rgba(168,85,247,0.3)"}` }}
+                                          />
+                                          {isDupe && inputVal && (
+                                            <span className="text-[9px] text-red-400 text-center">Already exists</span>
+                                          )}
+                                          <button type="button" onClick={commitColor}
+                                            disabled={!inputVal.trim() || isDupe}
+                                            className="w-full py-1 rounded-lg text-[10px] font-bold transition-all"
+                                            style={{
+                                              background: inputVal.trim() && !isDupe ? "linear-gradient(135deg,#a855f7,#7c3aed)" : "rgba(255,255,255,0.05)",
+                                              color: inputVal.trim() && !isDupe ? "#fff" : "#6b7280",
+                                              cursor: inputVal.trim() && !isDupe ? "pointer" : "not-allowed",
+                                            }}>
+                                            ✓ Add
+                                          </button>
+                                        </div>
+                                      );
+                                    })()}
+                                  </div>
+                                </div>
+                              );
+                            })}
                           </div>
-                        ))}
-                      </div>
+                        );
+                      })() : (
+                        /* ── No-color mode: original flat grid ── */
+                        <div>
+                          <p className="text-[10px] text-gray-500 mb-2 font-semibold uppercase tracking-widest">Har size ka stock alag set karo:</p>
+                          <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
+                            {formData.variants.map((variant, index) => (
+                              <div key={index} className="flex flex-col gap-1 p-2.5 rounded-xl"
+                                style={{ background: "rgba(59,130,246,0.08)", border: "1px solid rgba(59,130,246,0.2)" }}>
+                                <div className="flex items-center justify-between">
+                                  <span className="text-white text-sm font-black">Size {variant.label}</span>
+                                  <button type="button" onClick={() => removeVariant(index)}
+                                    className="text-red-400 hover:text-red-300 text-xs">✕</button>
+                                </div>
+                                <input type="number" inputMode="numeric" placeholder="Stock"
+                                  min="0"
+                                  value={variant.stock}
+                                  onChange={e => {
+                                    const val = Math.max(0, parseInt(e.target.value) || 0);
+                                    const updated = [...formData.variants];
+                                    updated[index] = { ...updated[index], stock: String(val) };
+                                    setFormData(f => ({ ...f, variants: updated }));
+                                  }}
+                                  className="w-full px-2 py-1.5 rounded-lg text-xs text-white outline-none text-center"
+                                  style={{ background: "rgba(255,255,255,0.06)", border: "1px solid rgba(59,130,246,0.25)" }} />
+                                <div className="grid grid-cols-2 gap-1">
+                                  <input type="number" inputMode="decimal" placeholder="Cost"
+                                    value={variant.costPrice}
+                                    onChange={e => {
+                                      const updated = [...formData.variants];
+                                      updated[index] = { ...updated[index], costPrice: e.target.value };
+                                      setFormData(f => ({ ...f, variants: updated }));
+                                    }}
+                                    className="w-full px-2 py-1 rounded-lg text-[10px] text-gray-300 outline-none text-center"
+                                    style={{ background: "rgba(255,255,255,0.04)", border: "1px solid rgba(255,255,255,0.1)" }} />
+                                  <input type="number" inputMode="decimal" placeholder="Price"
+                                    value={variant.sellingPrice}
+                                    onChange={e => {
+                                      const updated = [...formData.variants];
+                                      updated[index] = { ...updated[index], sellingPrice: e.target.value, price: e.target.value };
+                                      setFormData(f => ({ ...f, variants: updated }));
+                                    }}
+                                    className="w-full px-2 py-1 rounded-lg text-[10px] text-amber-400 outline-none text-center"
+                                    style={{ background: "rgba(255,255,255,0.04)", border: "1px solid rgba(255,255,255,0.1)" }} />
+                                </div>
+                              </div>
+                            ))}
+                          </div>
+                        </div>
+                      )}
                     </div>
                   ) : (
                     /* Normal variants list */

@@ -141,7 +141,7 @@ function getLocIcon(type) {
 // ── Product picker modal ──────────────────────────────────────────────────────
 function ProductPickerModal({ products, locations = [], onSelect, onClose }) {
   const [search, setSearch] = useState("");
-  const filtered = filteredProducts.filter(p =>
+  const filtered = products.filter(p =>
     (p.name || "").toLowerCase().includes(search.toLowerCase())
   );
 
@@ -260,6 +260,8 @@ function ItemRow({ item, idx, products, locations = [], onChange, onRemove, canR
   const [customVarType,    setCustomVarType]    = useState("none");
   const [customVarLabel,   setCustomVarLabel]   = useState("");
   const [customVarPrice,   setCustomVarPrice]   = useState("");
+  // size_range two-step: track which size is selected before showing colors
+  const [srSelectedSize,   setSrSelectedSize]   = useState("");
   const [suggestions, setSuggestions] = useState([]);
   const [showSug, setShowSug] = useState(false);
   const [isFocused, setIsFocused] = useState(false);
@@ -268,6 +270,19 @@ function ItemRow({ item, idx, products, locations = [], onChange, onRemove, canR
   // Find selected product
   const selectedProduct = item.productId ? products.find(p => p.id === item.productId) : null;
   const hasVariants = selectedProduct && selectedProduct.variantType !== "none" && selectedProduct.variants?.length > 0;
+  // Is this a size+color product? (variants have _sizeLabel field)
+  const isSizeColor = hasVariants && selectedProduct.variantType === "size_range" && selectedProduct.variants.some(v => v._sizeLabel);
+  // For size+color: unique sorted sizes from variants
+  const srUniqueSizes = isSizeColor
+    ? [...new Set(selectedProduct.variants.map(v => v._sizeLabel).filter(Boolean))]
+        .sort((a, b) => Number(a) - Number(b))
+    : [];
+  // Colors available for currently selected size
+  const srColorsForSize = isSizeColor && srSelectedSize
+    ? selectedProduct.variants
+        .map((v, i) => ({ ...v, _idx: i }))
+        .filter(v => v._sizeLabel === srSelectedSize)
+    : [];
 
   // filter products by description typed
   function handleDescChange(val) {
@@ -294,6 +309,7 @@ function ItemRow({ item, idx, products, locations = [], onChange, onRemove, canR
     onChange(idx, "description", p.name);
     onChange(idx, "productId", p.id);
     onChange(idx, "locationId", p.locationId || "");
+    setSrSelectedSize(""); // reset size step when product changes
 
     // Check if product has variants
     if (p.variantType !== "none" && p.variants?.length > 0) {
@@ -332,7 +348,8 @@ function ItemRow({ item, idx, products, locations = [], onChange, onRemove, canR
       }
       
       if (variant) {
-        onChange(idx, "unitPrice",    String(variant.price || ""));
+        // sellingPrice is the new field; fall back to price for older variant records
+        onChange(idx, "unitPrice",    String(variant.sellingPrice || variant.price || ""));
         onChange(idx, "stock",        String(variant.stock || 0));
         // Save variant label (e.g. "0.5 L") and unit (e.g. "L") for invoice PDF
         onChange(idx, "variantLabel", variant.label || "");
@@ -378,6 +395,11 @@ function ItemRow({ item, idx, products, locations = [], onChange, onRemove, canR
     document.addEventListener("mousedown", handler);
     return () => document.removeEventListener("mousedown", handler);
   }, []);
+
+  // Reset size step when product changes (e.g. via ProductPickerModal)
+  useEffect(() => {
+    setSrSelectedSize("");
+  }, [item.productId]);
 
   const variantMultiplier = item.variantLabel ? getVariantMultiplier(item.variantLabel, !!item.productId) : 1;
   const lineTotal = (Number(item.qty) || 0) * variantMultiplier * (Number(item.unitPrice) || 0);
@@ -640,38 +662,144 @@ function ItemRow({ item, idx, products, locations = [], onChange, onRemove, canR
 
       {/* Variant Selection Row (if product has variants) */}
       {hasVariants && (
-        <div className="flex items-center gap-2 pl-2 pb-1 border-l-2 border-amber-500/20">
-          <span className="text-[10px] text-gray-500 font-semibold uppercase tracking-wide min-w-[60px]">Variant:</span>
-          <select
-            value={item.variantId || ""}
-            onChange={e => handleVariantChange(e.target.value)}
-            style={{ 
-              ...base, 
-              fontSize: 12, 
-              padding: "6px 10px",
-              maxWidth: "200px",
-              background: "rgba(245,158,11,0.05)",
-              borderColor: item.variantId ? "rgba(245,158,11,0.3)" : "rgba(255,255,255,0.09)",
-            }}
-          >
-            <option value="" style={{ background: "#0d1117" }}>Select variant...</option>
-            {selectedProduct.variants.map((v, vIdx) => {
-              const varId = v.id || `var_${vIdx}`;
-              return (
-                <option key={varId} value={varId} style={{ background: "#0d1117" }}>
-                  {v.label} - {formatRs(v.price)} (Stock: {v.stock || 0})
-                </option>
-              );
-            })}
-          </select>
-          {item.variantId && (
-            <span className="text-[10px] px-2 py-1 rounded-md font-semibold"
-              style={{
-                background: stockStatus === "ok" ? "rgba(52,211,153,0.1)" : "rgba(248,113,113,0.1)",
-                color: stockStatus === "ok" ? "#34d399" : "#f87171",
-              }}>
-              {stockStatus === "low" ? `⚠ Only ${stock} available` : `✓ ${stock} in stock`}
-            </span>
+        <div className="pl-2 pb-1 border-l-2 border-amber-500/20">
+
+          {/* ── Size+Color two-step picker (size_range with colors) ── */}
+          {isSizeColor ? (
+            <div className="flex flex-col gap-2">
+
+              {/* Step 1: Size chips */}
+              <div className="flex items-start gap-2 flex-wrap">
+                <span className="text-[10px] text-gray-500 font-semibold uppercase tracking-wide mt-1 min-w-[36px]">Size:</span>
+                <div className="flex flex-wrap gap-1.5">
+                  {srUniqueSizes.map(size => {
+                    const totalForSize = selectedProduct.variants
+                      .filter(v => v._sizeLabel === size)
+                      .reduce((s, v) => s + (parseInt(v.stock) || 0), 0);
+                    const isSelected = srSelectedSize === size;
+                    return (
+                      <button key={size} type="button"
+                        onClick={() => {
+                          setSrSelectedSize(size);
+                          // clear any previously chosen color/variant
+                          onChange(idx, "variantId",    "");
+                          onChange(idx, "variantLabel", "");
+                          onChange(idx, "stock",        "");
+                          onChange(idx, "unitPrice",    "");
+                        }}
+                        className="px-2.5 py-1 rounded-lg text-xs font-bold transition-all"
+                        style={{
+                          background: isSelected ? "linear-gradient(135deg,#3b82f6,#2563eb)" : "rgba(59,130,246,0.08)",
+                          border: `1px solid ${isSelected ? "#3b82f6" : "rgba(59,130,246,0.25)"}`,
+                          color: isSelected ? "#fff" : "#93c5fd",
+                          opacity: totalForSize === 0 ? 0.4 : 1,
+                        }}>
+                        {size}
+                        {totalForSize === 0 && <span className="ml-1 text-[9px]">(out)</span>}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* Step 2: Color chips (only after size picked) */}
+              {srSelectedSize && (
+                <div className="flex items-start gap-2 flex-wrap">
+                  <span className="text-[10px] text-gray-500 font-semibold uppercase tracking-wide mt-1 min-w-[36px]">Color:</span>
+                  <div className="flex flex-wrap gap-1.5">
+                    {srColorsForSize.map(variant => {
+                      const varId = variant.id || `var_${variant._idx}`;
+                      const isChosen = item.variantId === varId;
+                      const colorStock = parseInt(variant.stock) || 0;
+                      return (
+                        <button key={varId} type="button"
+                          onClick={() => {
+                            onChange(idx, "variantId",    varId);
+                            onChange(idx, "variantLabel", variant.label || "");
+                            onChange(idx, "unitPrice",    String(variant.sellingPrice || variant.price || ""));
+                            onChange(idx, "stock",        String(colorStock));
+                            onChange(idx, "variantUnit",  "");
+                          }}
+                          className="flex items-center gap-1 px-2.5 py-1 rounded-full text-xs font-semibold transition-all"
+                          style={{
+                            background: isChosen ? "linear-gradient(135deg,#a855f7,#7c3aed)" : "rgba(168,85,247,0.08)",
+                            border: `1px solid ${isChosen ? "#a855f7" : "rgba(168,85,247,0.25)"}`,
+                            color: isChosen ? "#fff" : "#c084fc",
+                            opacity: colorStock === 0 ? 0.4 : 1,
+                          }}>
+                          🎨 {variant._colorLabel}
+                          <span className="text-[9px] opacity-70">({colorStock})</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
+              {/* Stock status badge after full selection */}
+              {item.variantId && (
+                <div className="flex items-center gap-2">
+                  <span className="text-[10px] px-2 py-1 rounded-md font-semibold"
+                    style={{
+                      background: stockStatus === "ok" ? "rgba(52,211,153,0.1)" : "rgba(248,113,113,0.1)",
+                      color: stockStatus === "ok" ? "#34d399" : "#f87171",
+                    }}>
+                    {stockStatus === "low" ? `⚠ Only ${stock} available` : `✓ ${stock} in stock`}
+                  </span>
+                  <span className="text-[10px] text-amber-400 font-semibold">
+                    {formatRs(Number(item.unitPrice))}
+                  </span>
+                  <button type="button"
+                    onClick={() => {
+                      setSrSelectedSize("");
+                      onChange(idx, "variantId",    "");
+                      onChange(idx, "variantLabel", "");
+                      onChange(idx, "stock",        "");
+                      onChange(idx, "unitPrice",    "");
+                    }}
+                    className="text-[10px] text-gray-600 hover:text-gray-400 underline">
+                    Change
+                  </button>
+                </div>
+              )}
+            </div>
+
+          ) : (
+            /* ── Generic variant dropdown (all other variant types) ── */
+            <div className="flex items-center gap-2">
+              <span className="text-[10px] text-gray-500 font-semibold uppercase tracking-wide min-w-[60px]">Variant:</span>
+              <select
+                value={item.variantId || ""}
+                onChange={e => handleVariantChange(e.target.value)}
+                style={{ 
+                  ...base, 
+                  fontSize: 12, 
+                  padding: "6px 10px",
+                  maxWidth: "200px",
+                  background: "rgba(245,158,11,0.05)",
+                  borderColor: item.variantId ? "rgba(245,158,11,0.3)" : "rgba(255,255,255,0.09)",
+                }}
+              >
+                <option value="" style={{ background: "#0d1117" }}>Select variant...</option>
+                {selectedProduct.variants.map((v, vIdx) => {
+                  const varId = v.id || `var_${vIdx}`;
+                  return (
+                    <option key={varId} value={varId} style={{ background: "#0d1117" }}>
+                      {v.label} - {formatRs(v.price)} (Stock: {v.stock || 0})
+                    </option>
+                  );
+                })}
+              </select>
+              {item.variantId && (
+                <span className="text-[10px] px-2 py-1 rounded-md font-semibold"
+                  style={{
+                    background: stockStatus === "ok" ? "rgba(52,211,153,0.1)" : "rgba(248,113,113,0.1)",
+                    color: stockStatus === "ok" ? "#34d399" : "#f87171",
+                  }}>
+                  {stockStatus === "low" ? `⚠ Only ${stock} available` : `✓ ${stock} in stock`}
+                </span>
+              )}
+            </div>
           )}
         </div>
       )}
@@ -881,6 +1009,11 @@ export default function InvoiceModal({ onClose, onSave, saving, initial, default
   );
   const [addPickerIdx, setAddPickerIdx] = useState(null); // picker for additional items
   const [showAddPurchase, setShowAddPurchase] = useState(false); // toggle add more purchase row
+  const [addSuggestions, setAddSuggestions] = useState([]); // autocomplete for add-more product input
+  const [showAddSug,     setShowAddSug]     = useState(false);
+  const [addSugPos,      setAddSugPos]      = useState({ top: 0, left: 0, width: 0 }); // fixed position for dropdown
+  const addDescRef = useRef(null); // ref for outside-click on add-more autocomplete
+  const addInputRef = useRef(null); // ref to the actual input for getBoundingClientRect
 
   // Sweet Alert State for stock validation
   const [alert, setAlert] = useState({ show: false, type: "", title: "", message: "" });
@@ -903,6 +1036,17 @@ export default function InvoiceModal({ onClose, onSave, saving, initial, default
     reader.onload = (ev) => setForm(p => ({ ...p, logoDataUrl: ev.target.result }));
     reader.readAsDataURL(file);
   }
+
+  // ── Close add-more autocomplete on outside click ─────────────────────────────
+  useEffect(() => {
+    function handler(e) {
+      if (addDescRef.current && !addDescRef.current.contains(e.target)) {
+        setShowAddSug(false);
+      }
+    }
+    document.addEventListener("mousedown", handler);
+    return () => document.removeEventListener("mousedown", handler);
+  }, []);
 
   // ── item helpers ─────────────────────────────────────────────────────────────
   function setItem(idx, k, v) {
@@ -935,19 +1079,70 @@ export default function InvoiceModal({ onClose, onSave, saving, initial, default
   }
   function handleAddPickerSelect(p) {
     if (addPickerIdx === null) return;
-    setAddItem(addPickerIdx, "description", p.name);
-    setAddItem(addPickerIdx, "productId", p.id);
-    setAddItem(addPickerIdx, "locationId", p.locationId || "");
-    if (p.variantType !== "none" && p.variants?.length > 0) {
-      setAddItem(addPickerIdx, "unitPrice", "");
-      setAddItem(addPickerIdx, "variantId", "");
-      setAddItem(addPickerIdx, "stock", "");
-    } else {
-      setAddItem(addPickerIdx, "unitPrice", String(p.price || ""));
-      setAddItem(addPickerIdx, "stock", String(p.stock || 0));
-      setAddItem(addPickerIdx, "variantId", "");
-    }
+    selectAddProduct(p);
     setAddPickerIdx(null);
+  }
+
+  // Shared: select a product into additionalItems[0]
+  function selectAddProduct(p) {
+    const hasVars = p.variantType !== "none" && p.variants?.length > 0;
+    setAdditionalItems(prev => {
+      const updated = [...prev];
+      updated[0] = {
+        ...updated[0],
+        description:  p.name,
+        productId:    p.id,
+        locationId:   p.locationId || "",
+        variantType:  p.variantType || "none",
+        unitPrice:    hasVars ? "" : String(p.sellingPrice || p.price || ""),
+        perKgRate:    hasVars ? "" : String(p.sellingPrice || p.price || ""),
+        stock:        hasVars ? "" : String(p.stock || 0),
+        variantId:    "",
+        variantLabel: "",
+        variantUnit:  "",
+        qty:          "",
+      };
+      return updated;
+    });
+    setAddSuggestions([]);
+    setShowAddSug(false);
+  }
+
+  // Autocomplete handler for add-more description input
+  function handleAddDescChange(val, inputEl) {
+    setAddItem(0, "description", val);
+    // clear product link when user manually types
+    setAddItem(0, "productId",    "");
+    setAddItem(0, "variantId",    "");
+    setAddItem(0, "stock",        "");
+    setAddItem(0, "unitPrice",    "");
+    setAddItem(0, "perKgRate",    "");
+    setAddItem(0, "variantLabel", "");
+    setAddItem(0, "variantUnit",  "");
+    if (val.trim().length > 0) {
+      const matches = filteredProducts.filter(p =>
+        (p.name || "").toLowerCase().startsWith(val.toLowerCase()) ||
+        (p.name || "").toLowerCase().includes(val.toLowerCase())
+      ).slice(0, 8);
+      setAddSuggestions(matches);
+      if (matches.length > 0) {
+        // Use the actual event target element for position — works regardless of which input is visible
+        if (inputEl) {
+          const rect = inputEl.getBoundingClientRect();
+          setAddSugPos({
+            top:   rect.bottom + 4,
+            left:  rect.left,
+            width: rect.width > 0 ? rect.width : 280,
+          });
+        }
+        setShowAddSug(true);
+      } else {
+        setShowAddSug(false);
+      }
+    } else {
+      setAddSuggestions([]);
+      setShowAddSug(false);
+    }
   }
 
   // Check if any additional items have been filled
@@ -1035,7 +1230,7 @@ export default function InvoiceModal({ onClose, onSave, saving, initial, default
       onClick={(e) => { if (e.target === overlayRef.current) onClose(); }}>
 
       <div className="relative w-full max-w-2xl my-2 sm:my-6 rounded-2xl flex flex-col"
-        style={{ background: "#0d1117", border: "1px solid rgba(255,255,255,0.1)" }}>
+        style={{ background: "#0d1117", border: "1px solid rgba(255,255,255,0.1)", overflow: "visible" }}>
 
         {/* ── Header ── */}
         <div className="flex items-center justify-between px-4 sm:px-6 py-4 sm:py-5 border-b border-white/[0.07]">
@@ -1049,7 +1244,7 @@ export default function InvoiceModal({ onClose, onSave, saving, initial, default
           </button>
         </div>
 
-        <form onSubmit={handleSubmit} className="flex flex-col gap-5 p-4 sm:p-6">
+        <form onSubmit={handleSubmit} className="flex flex-col gap-5 p-4 sm:p-6" style={{ overflow: "visible" }}>
 
           {/* ── Logo upload ── */}
           <div>
@@ -1243,46 +1438,38 @@ export default function InvoiceModal({ onClose, onSave, saving, initial, default
 
           {/* ── Add More Purchase (Edit mode only) ── */}
           {initial && (() => {
-            // Find first real product (non prev-balance) from invoice items
-            const firstRealItem = form.items.find(
-              it => it.description && !it.description.startsWith("Previous Balance · INV-")
-            );
-            const productName = firstRealItem?.description || "";
-
-            // Find the inventory product linked to the first real item
-            const linkedProduct = firstRealItem?.productId
-              ? activeProducts.find(p => p.id === firstRealItem.productId)
-              // fallback: match by name if productId not stored
-              || activeProducts.find(p => p.name?.toLowerCase() === (firstRealItem?.description || "").toLowerCase())
-              : activeProducts.find(p => p.name?.toLowerCase() === (firstRealItem?.description || "").toLowerCase());
+            // Derive linked product from whatever is currently in additionalItems[0]
+            const addDesc = additionalItems[0]?.description || "";
+            const addProductId = additionalItems[0]?.productId || "";
+            const linkedProduct = addProductId
+              ? activeProducts.find(p => p.id === addProductId)
+              : null;
             const linkedVariants = linkedProduct?.variants || [];
-            
+
             // Common variant presets (independent of inventory)
             const commonVariantPresets = ["0.25", "0.5", "0.75", "1", "2", "5", "10", "20", "50"];
-            const variantUnit    = linkedProduct
+            const variantUnit = linkedProduct
               ? ({ weight: "kg", volume: "L", length: "m" }[linkedProduct.variantType] || "")
-              : (firstRealItem?.variantUnit || "");
+              : (additionalItems[0]?.variantUnit || "");
 
-            // Show variant mode if product has variants or item has variant info
-            const showVariantMode = linkedVariants.length > 0
-              || !!(firstRealItem?.variantUnit)
-              || !!(firstRealItem?.variantLabel);
+            // Show variant mode only if selected product actually has variants
+            const showVariantMode = linkedVariants.length > 0;
 
             // variantMultiplier: e.g. "0.5 kg" → 0.5
-            const curVariantLabel = additionalItems[0]?.variantLabel || firstRealItem?.variantLabel || "";
+            const curVariantLabel = additionalItems[0]?.variantLabel || "";
             const curVariantUnit  = additionalItems[0]?.variantUnit  || variantUnit;
             const variantMultiplier = curVariantLabel ? (parseFloat(curVariantLabel) > 0 ? parseFloat(curVariantLabel) : 1) : 1;
 
             // perKgRate: editable by user (stored in a separate state key "perKgRate")
             // We store it in additionalItems[0].perKgRate
-            const curPerKgRate  = additionalItems[0]?.perKgRate  ?? (firstRealItem?.unitPrice || "");
+            const curPerKgRate  = additionalItems[0]?.perKgRate  ?? "";
             const curQty        = additionalItems[0]?.qty        ?? "";
             // per unit price = variantMultiplier × perKgRate (readonly)
             const perUnitPrice  = curPerKgRate !== "" ? (variantMultiplier * Number(curPerKgRate)).toFixed(2) : "";
             const lineTotal     = (Number(curQty) || 0) * (Number(perUnitPrice) || 0);
 
             // For normal (non-variant) mode
-            const curUnitPrice  = additionalItems[0]?.unitPrice  ?? (firstRealItem?.unitPrice || "");
+            const curUnitPrice  = additionalItems[0]?.unitPrice  ?? "";
             const normalTotal   = (Number(curQty) || 0) * (Number(curUnitPrice) || 0);
 
             return (
@@ -1291,16 +1478,18 @@ export default function InvoiceModal({ onClose, onSave, saving, initial, default
                   <button type="button"
                     onClick={() => {
                       setAdditionalItems([{
-                        description:  productName,
+                        description:  "",
                         qty:          "",
-                        unitPrice:    firstRealItem?.unitPrice || "",
-                        perKgRate:    firstRealItem?.unitPrice || "",
-                        productId:    firstRealItem?.productId   || "",
-                        variantId:    firstRealItem?.variantId   || "",
-                        variantLabel: firstRealItem?.variantLabel || "",
-                        variantUnit:  variantUnit || firstRealItem?.variantUnit || "",
-                        stock:        firstRealItem?.stock || "",
+                        unitPrice:    "",
+                        perKgRate:    "",
+                        productId:    "",
+                        variantId:    "",
+                        variantLabel: "",
+                        variantUnit:  "",
+                        stock:        "",
                       }]);
+                      setAddSuggestions([]);
+                      setShowAddSug(false);
                       setShowAddPurchase(true);
                     }}
                     className="flex items-center gap-2 text-xs font-semibold px-4 py-2.5 rounded-xl transition-all hover:scale-105"
@@ -1308,8 +1497,8 @@ export default function InvoiceModal({ onClose, onSave, saving, initial, default
                     ➕ Add More Purchase
                   </button>
                 ) : (
-                  <div className="rounded-xl overflow-hidden"
-                    style={{ border: "1px solid rgba(245,158,11,0.3)", background: "rgba(245,158,11,0.04)" }}>
+                  <div className="rounded-xl"
+                    style={{ border: "1px solid rgba(245,158,11,0.3)", background: "rgba(245,158,11,0.04)", overflow: "visible" }}>
                     {/* Header */}
                     <div className="flex items-center justify-between px-4 py-3"
                       style={{ borderBottom: "1px solid rgba(245,158,11,0.15)" }}>
@@ -1336,15 +1525,51 @@ export default function InvoiceModal({ onClose, onSave, saving, initial, default
                           {/* Desktop row */}
                           <div className="hidden sm:grid gap-2 items-center"
                             style={{ gridTemplateColumns: "1fr 80px 110px 110px 80px" }}>
-                            {/* Product + variant label */}
-                            <div className="px-3 py-2 rounded-xl text-sm truncate"
-                              style={{ background: "rgba(255,255,255,0.03)", border: "1.5px solid rgba(255,255,255,0.08)", color: "#9ca3af" }}>
-                              {additionalItems[0]?.description || "—"}
-                              {curVariantLabel && (
-                                <span className="ml-1.5 px-1.5 py-0.5 rounded text-[10px] font-semibold"
-                                  style={{ background: "rgba(245,158,11,0.15)", color: "#f59e0b" }}>
-                                  {curVariantLabel}
-                                </span>
+                            {/* Product — editable with autocomplete */}
+                            <div ref={addDescRef} className="relative">
+                              <input
+                                ref={addInputRef}
+                                type="text"
+                                placeholder="Search product..."
+                                value={additionalItems[0]?.description || ""}
+                                onChange={e => handleAddDescChange(e.target.value, e.target)}
+                                onFocus={() => {
+                                  if (addSuggestions.length > 0) {
+                                    if (addInputRef.current) {
+                                      const rect = addInputRef.current.getBoundingClientRect();
+                                      setAddSugPos({ top: rect.bottom + 4, left: rect.left, width: rect.width });
+                                    }
+                                    setShowAddSug(true);
+                                  }
+                                }}
+                                onBlur={() => setTimeout(() => setShowAddSug(false), 150)}
+                                autoComplete="off"
+                                style={{ ...base, paddingRight: 32, fontSize: 13 }}
+                              />
+                              <button type="button" onClick={() => setAddPickerIdx(0)}
+                                title="Browse all products"
+                                className="absolute right-2 top-1/2 -translate-y-1/2 text-gray-500 hover:text-amber-400 transition-colors text-sm">
+                                📦
+                              </button>
+                              {showAddSug && addSuggestions.length > 0 && (
+                                <div className="absolute top-full left-0 right-0 mt-1 rounded-xl overflow-hidden z-[9999]"
+                                  style={{ background: "#0d1117", border: "1px solid rgba(255,255,255,0.12)", boxShadow: "0 8px 32px rgba(0,0,0,0.8)" }}>
+                                  {addSuggestions.map(p => {
+                                    const hasVars = p.variantType !== "none" && p.variants?.length > 0;
+                                    const totalStock = hasVars ? p.variants.reduce((s,v) => s+(parseInt(v.stock)||0),0) : (p.stock||0);
+                                    return (
+                                      <button key={p.id} type="button"
+                                        onMouseDown={() => selectAddProduct(p)}
+                                        className="w-full flex items-center justify-between px-3 py-2.5 text-left hover:bg-white/[0.04] transition-colors border-b border-white/[0.04] last:border-0">
+                                        <div>
+                                          <p className="text-white text-xs font-medium">{p.name}{hasVars && <span className="text-gray-500 text-[10px] ml-1">({p.variants.length} variants)</span>}</p>
+                                          <p className="text-gray-500 text-[10px]">Stock: {totalStock}</p>
+                                        </div>
+                                        <p className="text-amber-400 text-xs font-bold ml-2">{hasVars ? "Select →" : formatRs(p.sellingPrice || p.price)}</p>
+                                      </button>
+                                    );
+                                  })}
+                                </div>
                               )}
                             </div>
                             {/* Units — how many units (integer) */}
@@ -1406,16 +1631,163 @@ export default function InvoiceModal({ onClose, onSave, saving, initial, default
                             </div>
                           )}
 
+                          {/* ── Size+Color variant picker for inventory size_range products ── */}
+                          {linkedVariants.length > 0 && (() => {
+                            const isSC = linkedVariants.some(v => v._sizeLabel);
+                            const curVarId = additionalItems[0]?.variantId || "";
+                            const addSrSize = additionalItems[0]?._pickedSize || "";
+
+                            if (isSC) {
+                              // Two-step: size chips → color chips
+                              const uniqueSizes = [...new Set(linkedVariants.map(v => v._sizeLabel).filter(Boolean))]
+                                .sort((a,b) => Number(a)-Number(b));
+                              const colorsForSize = addSrSize
+                                ? linkedVariants.map((v,i)=>({...v,_vi:i})).filter(v => v._sizeLabel === addSrSize)
+                                : [];
+                              return (
+                                <div className="flex flex-col gap-2 pt-1">
+                                  <div className="flex items-start gap-2 flex-wrap">
+                                    <span className="text-[10px] text-gray-500 font-semibold uppercase tracking-wide mt-1 min-w-[36px]">Size:</span>
+                                    <div className="flex flex-wrap gap-1.5">
+                                      {uniqueSizes.map(sz => {
+                                        const tot = linkedVariants.filter(v=>v._sizeLabel===sz).reduce((s,v)=>s+(parseInt(v.stock)||0),0);
+                                        const isSel = addSrSize === sz;
+                                        return (
+                                          <button key={sz} type="button"
+                                            onClick={() => {
+                                              setAddItem(0,"_pickedSize",sz);
+                                              setAddItem(0,"variantId","");
+                                              setAddItem(0,"variantLabel","");
+                                              setAddItem(0,"unitPrice","");
+                                              setAddItem(0,"stock","");
+                                            }}
+                                            className="px-2.5 py-1 rounded-lg text-xs font-bold transition-all"
+                                            style={{
+                                              background: isSel ? "linear-gradient(135deg,#3b82f6,#2563eb)" : "rgba(59,130,246,0.08)",
+                                              border:`1px solid ${isSel?"#3b82f6":"rgba(59,130,246,0.25)"}`,
+                                              color: isSel?"#fff":"#93c5fd",
+                                              opacity: tot===0?0.4:1,
+                                            }}>
+                                            {sz}{tot===0&&<span className="ml-1 text-[9px]">(out)</span>}
+                                          </button>
+                                        );
+                                      })}
+                                    </div>
+                                  </div>
+                                  {addSrSize && (
+                                    <div className="flex items-start gap-2 flex-wrap">
+                                      <span className="text-[10px] text-gray-500 font-semibold uppercase tracking-wide mt-1 min-w-[36px]">Color:</span>
+                                      <div className="flex flex-wrap gap-1.5">
+                                        {colorsForSize.map(variant => {
+                                          const vId = variant.id || `var_${variant._vi}`;
+                                          const isChosen = curVarId === vId;
+                                          const cs = parseInt(variant.stock)||0;
+                                          return (
+                                            <button key={vId} type="button"
+                                              onClick={() => {
+                                                setAddItem(0,"variantId",vId);
+                                                setAddItem(0,"variantLabel",variant.label||"");
+                                                setAddItem(0,"unitPrice",String(variant.sellingPrice||variant.price||""));
+                                                setAddItem(0,"perKgRate",String(variant.sellingPrice||variant.price||""));
+                                                setAddItem(0,"stock",String(cs));
+                                                setAddItem(0,"variantUnit","");
+                                              }}
+                                              className="flex items-center gap-1 px-2.5 py-1 rounded-full text-xs font-semibold transition-all"
+                                              style={{
+                                                background: isChosen?"linear-gradient(135deg,#a855f7,#7c3aed)":"rgba(168,85,247,0.08)",
+                                                border:`1px solid ${isChosen?"#a855f7":"rgba(168,85,247,0.25)"}`,
+                                                color: isChosen?"#fff":"#c084fc",
+                                                opacity: cs===0?0.4:1,
+                                              }}>
+                                              🎨 {variant._colorLabel}<span className="text-[9px] opacity-70 ml-0.5">({cs})</span>
+                                            </button>
+                                          );
+                                        })}
+                                      </div>
+                                    </div>
+                                  )}
+                                  {curVarId && (
+                                    <div className="flex items-center gap-2">
+                                      <span className="text-[10px] px-2 py-0.5 rounded-md font-semibold"
+                                        style={{background:"rgba(52,211,153,0.1)",color:"#34d399"}}>
+                                        ✓ {additionalItems[0]?.stock||0} in stock
+                                      </span>
+                                      <span className="text-[10px] text-amber-400 font-semibold">
+                                        {formatRs(Number(additionalItems[0]?.unitPrice||0))}
+                                      </span>
+                                    </div>
+                                  )}
+                                </div>
+                              );
+                            }
+
+                            // Generic inventory variants (size, weight, etc.) — simple select
+                            return (
+                              <div className="flex items-center gap-2 flex-wrap pt-1">
+                                <span className="text-[10px] text-gray-500 font-semibold uppercase tracking-wide min-w-[60px]">Variant:</span>
+                                <select
+                                  value={curVarId}
+                                  onChange={e => {
+                                    const vId = e.target.value;
+                                    const v = linkedVariants.find((v,i) => (v.id||`var_${i}`) === vId);
+                                    if (v) {
+                                      setAddItem(0,"variantId",vId);
+                                      setAddItem(0,"variantLabel",v.label||"");
+                                      setAddItem(0,"unitPrice",String(v.sellingPrice||v.price||""));
+                                      setAddItem(0,"perKgRate",String(v.sellingPrice||v.price||""));
+                                      setAddItem(0,"stock",String(parseInt(v.stock)||0));
+                                    } else {
+                                      setAddItem(0,"variantId","");
+                                      setAddItem(0,"variantLabel","");
+                                      setAddItem(0,"unitPrice","");
+                                      setAddItem(0,"stock","");
+                                    }
+                                  }}
+                                  style={{...base,fontSize:12,padding:"6px 10px",maxWidth:"200px",background:"rgba(245,158,11,0.05)",borderColor:curVarId?"rgba(245,158,11,0.3)":"rgba(255,255,255,0.09)"}}>
+                                  <option value="" style={{background:"#0d1117"}}>Select variant…</option>
+                                  {linkedVariants.map((v,i) => {
+                                    const vId = v.id||`var_${i}`;
+                                    return <option key={vId} value={vId} style={{background:"#0d1117"}}>{v.label} — {formatRs(v.sellingPrice||v.price)} (Stock: {v.stock||0})</option>;
+                                  })}
+                                </select>
+                              </div>
+                            );
+                          })()}
+
                           {/* Mobile stacked */}
                           <div className="sm:hidden flex flex-col gap-3">
-                            <div className="px-3 py-2 rounded-xl text-sm"
-                              style={{ background: "rgba(255,255,255,0.03)", border: "1.5px solid rgba(255,255,255,0.08)", color: "#9ca3af" }}>
-                              {additionalItems[0]?.description || "—"}
-                              {curVariantLabel && (
-                                <span className="ml-1.5 px-1.5 py-0.5 rounded text-[10px] font-semibold"
-                                  style={{ background: "rgba(245,158,11,0.15)", color: "#f59e0b" }}>
-                                  {curVariantLabel}
-                                </span>
+                            <div className="relative">
+                              <input
+                                ref={addInputRef}
+                                type="text"
+                                placeholder="Search product..."
+                                value={additionalItems[0]?.description || ""}
+                                onChange={e => handleAddDescChange(e.target.value, e.target)}
+                                onFocus={() => {
+                                  if (addSuggestions.length > 0 && addInputRef.current) {
+                                    const r = addInputRef.current.getBoundingClientRect();
+                                    setAddSugPos({ top: r.bottom + 4, left: r.left, width: r.width });
+                                    setShowAddSug(true);
+                                  }
+                                }}
+                                onBlur={() => setTimeout(() => setShowAddSug(false), 150)}
+                                autoComplete="off"
+                                style={{ ...base, paddingRight: 32, fontSize: 13, width: "100%" }}
+                              />
+                              <button type="button" onClick={() => setAddPickerIdx(0)}
+                                className="absolute right-2 top-1/2 -translate-y-1/2 text-gray-500 hover:text-amber-400 text-sm">📦</button>
+                              {showAddSug && addSuggestions.length > 0 && (
+                                <div className="absolute top-full left-0 right-0 mt-1 rounded-xl overflow-hidden z-[9999]"
+                                  style={{ background: "#0d1117", border: "1px solid rgba(255,255,255,0.12)", boxShadow: "0 8px 32px rgba(0,0,0,0.8)" }}>
+                                  {addSuggestions.map(p => (
+                                    <button key={p.id} type="button"
+                                      onMouseDown={() => selectAddProduct(p)}
+                                      className="w-full flex items-center justify-between px-3 py-2 text-left hover:bg-white/[0.04] border-b border-white/[0.04] last:border-0">
+                                      <p className="text-white text-xs font-medium">{p.name}</p>
+                                      <p className="text-amber-400 text-xs font-bold">{formatRs(p.sellingPrice || p.price)}</p>
+                                    </button>
+                                  ))}
+                                </div>
                               )}
                             </div>
                             <div className="grid gap-2" style={{ gridTemplateColumns: "1fr 1fr" }}>
@@ -1468,9 +1840,49 @@ export default function InvoiceModal({ onClose, onSave, saving, initial, default
                           {/* Desktop row */}
                           <div className="hidden sm:grid gap-2 items-center"
                             style={{ gridTemplateColumns: "1fr 90px 110px 90px" }}>
-                            <div className="px-3 py-2 rounded-xl text-sm truncate"
-                              style={{ background: "rgba(255,255,255,0.03)", border: "1.5px solid rgba(255,255,255,0.08)", color: "#9ca3af" }}>
-                              {additionalItems[0]?.description || "—"}
+                            <div ref={addDescRef} className="relative">
+                              <input
+                                ref={addInputRef}
+                                type="text"
+                                placeholder="Search product..."
+                                value={additionalItems[0]?.description || ""}
+                                onChange={e => handleAddDescChange(e.target.value, e.target)}
+                                onFocus={() => {
+                                  if (addSuggestions.length > 0 && addInputRef.current) {
+                                    const r = addInputRef.current.getBoundingClientRect();
+                                    setAddSugPos({ top: r.bottom + 4, left: r.left, width: r.width });
+                                    setShowAddSug(true);
+                                  }
+                                }}
+                                onBlur={() => setTimeout(() => setShowAddSug(false), 150)}
+                                autoComplete="off"
+                                style={{ ...base, paddingRight: 32, fontSize: 13 }}
+                              />
+                              <button type="button" onClick={() => setAddPickerIdx(0)}
+                                title="Browse all products"
+                                className="absolute right-2 top-1/2 -translate-y-1/2 text-gray-500 hover:text-amber-400 transition-colors text-sm">
+                                📦
+                              </button>
+                              {showAddSug && addSuggestions.length > 0 && (
+                                <div className="absolute top-full left-0 right-0 mt-1 rounded-xl overflow-hidden z-[9999]"
+                                  style={{ background: "#0d1117", border: "1px solid rgba(255,255,255,0.12)", boxShadow: "0 8px 32px rgba(0,0,0,0.8)" }}>
+                                  {addSuggestions.map(p => {
+                                    const hasVars = p.variantType !== "none" && p.variants?.length > 0;
+                                    const totalStock = hasVars ? p.variants.reduce((s,v) => s+(parseInt(v.stock)||0),0) : (p.stock||0);
+                                    return (
+                                      <button key={p.id} type="button"
+                                        onMouseDown={() => selectAddProduct(p)}
+                                        className="w-full flex items-center justify-between px-3 py-2.5 text-left hover:bg-white/[0.04] transition-colors border-b border-white/[0.04] last:border-0">
+                                        <div>
+                                          <p className="text-white text-xs font-medium">{p.name}{hasVars && <span className="text-gray-500 text-[10px] ml-1">({p.variants.length} variants)</span>}</p>
+                                          <p className="text-gray-500 text-[10px]">Stock: {totalStock}</p>
+                                        </div>
+                                        <p className="text-amber-400 text-xs font-bold ml-2">{hasVars ? "Select →" : formatRs(p.sellingPrice || p.price)}</p>
+                                      </button>
+                                    );
+                                  })}
+                                </div>
+                              )}
                             </div>
                             <input
                               type="number" inputMode="numeric" min="1" placeholder="Qty"
@@ -1491,9 +1903,39 @@ export default function InvoiceModal({ onClose, onSave, saving, initial, default
                           </div>
                           {/* Mobile stacked */}
                           <div className="sm:hidden flex flex-col gap-2">
-                            <div className="px-3 py-2 rounded-xl text-sm truncate"
-                              style={{ background: "rgba(255,255,255,0.03)", border: "1.5px solid rgba(255,255,255,0.08)", color: "#9ca3af" }}>
-                              {additionalItems[0]?.description || "—"}
+                            <div className="relative">
+                              <input
+                                ref={addInputRef}
+                                type="text"
+                                placeholder="Search product..."
+                                value={additionalItems[0]?.description || ""}
+                                onChange={e => handleAddDescChange(e.target.value, e.target)}
+                                onFocus={() => {
+                                  if (addSuggestions.length > 0 && addInputRef.current) {
+                                    const r = addInputRef.current.getBoundingClientRect();
+                                    setAddSugPos({ top: r.bottom + 4, left: r.left, width: r.width });
+                                    setShowAddSug(true);
+                                  }
+                                }}
+                                onBlur={() => setTimeout(() => setShowAddSug(false), 150)}
+                                autoComplete="off"
+                                style={{ ...base, paddingRight: 32, fontSize: 13, width: "100%" }}
+                              />
+                              <button type="button" onClick={() => setAddPickerIdx(0)}
+                                className="absolute right-2 top-1/2 -translate-y-1/2 text-gray-500 hover:text-amber-400 text-sm">📦</button>
+                              {showAddSug && addSuggestions.length > 0 && (
+                                <div className="absolute top-full left-0 right-0 mt-1 rounded-xl overflow-hidden z-[9999]"
+                                  style={{ background: "#0d1117", border: "1px solid rgba(255,255,255,0.12)", boxShadow: "0 8px 32px rgba(0,0,0,0.8)" }}>
+                                  {addSuggestions.map(p => (
+                                    <button key={p.id} type="button"
+                                      onMouseDown={() => selectAddProduct(p)}
+                                      className="w-full flex items-center justify-between px-3 py-2 text-left hover:bg-white/[0.04] border-b border-white/[0.04] last:border-0">
+                                      <p className="text-white text-xs font-medium">{p.name}</p>
+                                      <p className="text-amber-400 text-xs font-bold">{formatRs(p.sellingPrice || p.price)}</p>
+                                    </button>
+                                  ))}
+                                </div>
+                              )}
                             </div>
                             <div className="grid gap-2 items-center" style={{ gridTemplateColumns: "1fr 1fr" }}>
                               <div>
