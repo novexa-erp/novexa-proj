@@ -8,8 +8,16 @@ import {
 import { db } from "@/lib/firebase";
 import { getLimits, checkMonthlyLimit, loadPlansFromFirestore, getEffectiveLimit } from "@/lib/planLimits";
 import InvoiceModal, { EMPTY_FORM, calcTotals } from "./InvoiceModal";
+import CustomerAddSellModal from "./CustomerAddSellModal";
 import InvoicePDFModal from "./InvoicePDF";
 import CustomerHistoryPDFModal from "./CustomerHistoryPDF";
+import {
+  getInvoiceBalance,
+  getInvoiceBaseAmount,
+  getInvoiceOriginalItems,
+  getInvoicePurchaseCreditApplied,
+  getInvoicePurchaseTotal,
+} from "./customerInvoiceUtils";
 import SweetAlert from "./SweetAlert";
 import EmailConfirmationDialog from "./EmailConfirmationDialog";
 import { generateInvoicePdfBase64, sendInvoiceEmail } from "@/lib/emailUtils";
@@ -35,6 +43,33 @@ async function fetchInvoicePayments(db, uid, invoiceId) {
 function formatRs(n) {
   if (!n && n !== 0) return "Rs. 0";
   return "Rs. " + Number(n).toLocaleString("en-PK");
+}
+function getLocalDateInputValue(date = new Date()) {
+  const year = date.getFullYear();
+  const month = String(date.getMonth() + 1).padStart(2, "0");
+  const day = String(date.getDate()).padStart(2, "0");
+  return `${year}-${month}-${day}`;
+}
+function parseLocalPaymentDate(value) {
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(value || "");
+  if (!match) return null;
+  const [, yearValue, monthValue, dayValue] = match;
+  const now = new Date();
+  const date = new Date(
+    Number(yearValue),
+    Number(monthValue) - 1,
+    Number(dayValue),
+    now.getHours(),
+    now.getMinutes(),
+    now.getSeconds(),
+    now.getMilliseconds()
+  );
+  if (
+    date.getFullYear() !== Number(yearValue) ||
+    date.getMonth() !== Number(monthValue) - 1 ||
+    date.getDate() !== Number(dayValue)
+  ) return null;
+  return date;
 }
 function fmtDate(ts) {
   if (!ts) return "—";
@@ -285,8 +320,10 @@ function CustomerDetail({ customer, uid, products, userDoc, onBack, onEdit, onDe
   const [pdfInv,       setPdfInv]       = useState(null);
   // ── Quick Pay Modal State ────────────────────────────────────────────────────
   const [payTarget,    setPayTarget]    = useState(null);
-  const [payForm,      setPayForm]      = useState({ amount: "", method: "cash", payerName: "", payerContact: "", receiverName: "", receiverContact: "" });
+  const [payForm,      setPayForm]      = useState({ amount: "", date: getLocalDateInputValue(), method: "cash", payerName: "", payerContact: "", receiverName: "", receiverContact: "" });
   const [savingPay,    setSavingPay]    = useState(false);
+  const [addSellTarget, setAddSellTarget] = useState(null);
+  const [savingSell,    setSavingSell]    = useState(false);
 
   // ── Quick Return Modal State ─────────────────────────────────────────────────
   const [returnTarget, setReturnTarget] = useState(null);
@@ -382,14 +419,7 @@ function CustomerDetail({ customer, uid, products, userDoc, onBack, onEdit, onDe
   // Also subtracts goods returns from payments collection
   const isPrevBalItem = it => (it.description || "").startsWith("Previous Balance · INV-");
   const getActualBalance = inv => {
-    const actualAmt = inv.actualAmount != null
-      ? Number(inv.actualAmount)
-      : (inv.items || []).filter(it => !isPrevBalItem(it))
-          .reduce((s, it) => s + (Number(it.qty) || 0) * getVarMult(it) * (Number(it.unitPrice) || 0), 0);
-    const invReturnsTotal = customerPayments
-      .filter(p => p.type === "return" && p.invoiceId === inv.id)
-      .reduce((s, p) => s + (Number(p.returnAmount) || 0), 0);
-    return Math.max(0, actualAmt - (Number(inv.amountPaid) || 0) - invReturnsTotal);
+    return getInvoiceBalance(inv, customerPayments, getVarMult);
   };
 
   // Find invoice IDs whose balance has been carried forward into a newer invoice
@@ -415,17 +445,23 @@ function CustomerDetail({ customer, uid, products, userDoc, onBack, onEdit, onDe
     .filter(p => p.type === "return" && p.invoiceId && custInvoiceIdSet.has(p.invoiceId))
     .reduce((s, p) => s + (Number(p.returnAmount) || 0), 0);
 
-  const totalBusiness = custInvoices.reduce((s, i) => {
-    const amt = i.actualAmount != null
-      ? Number(i.actualAmount)
-      : (i.items || []).filter(it => !isPrevBalItem(it))
-          .reduce((sum, it) => sum + (Number(it.qty) || 0) * getVarMult(it) * (Number(it.unitPrice) || 0), 0);
-    return s + amt;
-  }, 0) - totalReturns;
-  const totalPaid = custInvoices.reduce((s, i) => s + (Number(i.amountPaid) || 0), 0);
+  const totalBusiness = custInvoices.reduce(
+    (sum, invoice) =>
+      sum +
+      getInvoiceBaseAmount(invoice, customerPayments, getVarMult) +
+      getInvoicePurchaseTotal(invoice.id, customerPayments),
+    0
+  ) - totalReturns;
+  const totalPaid = custInvoices.reduce((sum, invoice) => sum + (Number(invoice.amountPaid) || 0), 0) +
+    customerPayments.reduce((sum, payment) =>
+      sum + (payment.type === "received"
+        ? (Number(payment.creditAmount) || 0) - (Number(payment.creditApplied) || 0)
+        : 0),
+    0);
 
   // Total balance = sum of actual balances per invoice (avoids double-counting carry-forwards)
   const totalBalance = custInvoices.reduce((s, i) => s + getActualBalance(i), 0);
+  const customerCreditBalance = Math.max(0, Number(customer.creditBalance) || 0);
   const paidCount     = custInvoices.filter(i => i.status === "Paid").length;
 
   // ── generate invoice with prev balance carried forward ───────────────────
@@ -480,18 +516,21 @@ function CustomerDetail({ customer, uid, products, userDoc, onBack, onEdit, onDe
     if (!payTarget || savingPay) return;
     const paymentAmount = Number(payForm.amount) || 0;
     if (paymentAmount <= 0) return;
+    const paymentDate = parseLocalPaymentDate(payForm.date);
+    if (!paymentDate) {
+      setAlert({ show: true, type: "error", title: "Invalid Payment Date", message: "Please select a valid payment date." });
+      return;
+    }
 
     const inv = payTarget;
-    const isPrevBalItem = it => (it.description || "").startsWith("Previous Balance · INV-");
-    const invActualAmt  = inv.actualAmount != null
-      ? Number(inv.actualAmount)
-      : (inv.items || []).filter(it => !isPrevBalItem(it))
-          .reduce((s, it) => s + (Number(it.qty) || 0) * getVarMult(it) * (Number(it.unitPrice) || 0), 0)
-        || Number(inv.amount) || 0;
+    const invActualAmt = getInvoiceBaseAmount(inv, customerPayments, getVarMult) +
+      getInvoicePurchaseTotal(inv.id, customerPayments);
     const currentPaid     = Number(inv.amountPaid) || 0;
-    const previousBalance = Math.max(0, invActualAmt - currentPaid);
-    const newTotalPaid    = currentPaid + paymentAmount;
-    const newBalance      = Math.max(0, invActualAmt - newTotalPaid);
+    const previousBalance = getInvoiceBalance(inv, customerPayments, getVarMult);
+    const appliedToInvoice = Math.min(paymentAmount, previousBalance);
+    const creditAmount     = Math.max(0, paymentAmount - appliedToInvoice);
+    const newTotalPaid     = currentPaid + appliedToInvoice;
+    const newBalance       = Math.max(0, previousBalance - appliedToInvoice);
     const newStatus       = newBalance === 0 ? "Paid" : newTotalPaid > 0 ? "Partial" : "Unpaid";
 
     setSavingPay(true);
@@ -500,53 +539,183 @@ function CustomerDetail({ customer, uid, products, userDoc, onBack, onEdit, onDe
         amountPaid:    newTotalPaid,
         balance:       newBalance,
         status:        newStatus,
-        lastPaymentAt: serverTimestamp(),
+        lastPaymentAt: paymentDate,
         updatedAt:     serverTimestamp(),
       };
-      // Update customer subcollection invoice
-      await updateDoc(
-        doc(db, "users", uid, "customers", customer.id, "invoices", inv.id),
-        updatePayload
-      );
+      const customerRef = doc(db, "users", uid, "customers", customer.id);
+      const invoiceRef = doc(db, "users", uid, "customers", customer.id, "invoices", inv.id);
+      const paymentRef = doc(collection(db, "users", uid, "payments"));
+      const paymentRecord = {
+        type: "received",
+        amount: previousBalance,
+        paid: paymentAmount,
+        appliedToInvoice,
+        creditAmount,
+        balance: newBalance,
+        historyBalance: newBalance,
+        invoiceActualAmount: invActualAmt,
+        invoiceId: inv.id,
+        invoiceNumber: inv.invoiceNumber || `INV-${inv.id.slice(-4).toUpperCase()}`,
+        customerId: customer.id,
+        customer: customer.name,
+        payerName: payForm.payerName || customer.name,
+        payerContact: payForm.payerContact || customer.phone || "",
+        receiverName: payForm.receiverName || "",
+        receiverContact: payForm.receiverContact || "",
+        description: `Payment for invoice ${inv.invoiceNumber || inv.id.slice(-4).toUpperCase()} from ${customer.name}`,
+        method: payForm.method || "cash",
+        status: newStatus,
+        createdAt: paymentDate,
+      };
+
+      await runTransaction(db, async transaction => {
+        const [customerSnapshot, invoiceSnapshot] = await Promise.all([
+          transaction.get(customerRef),
+          transaction.get(invoiceRef),
+        ]);
+        if (!customerSnapshot.exists() || !invoiceSnapshot.exists()) {
+          throw new Error("Customer or invoice could not be found.");
+        }
+        if (creditAmount > 0) {
+          const currentCredit = Math.max(0, Number(customerSnapshot.data().creditBalance) || 0);
+          transaction.update(customerRef, {
+            creditBalance: currentCredit + creditAmount,
+            updatedAt: serverTimestamp(),
+          });
+        }
+        transaction.update(invoiceRef, updatePayload);
+        transaction.set(paymentRef, paymentRecord);
+      });
+
       // Mirror to global invoices
       await updateDoc(
         doc(db, "users", uid, "invoices", inv.id),
         updatePayload
       ).catch(() => {});
 
-      // Create payment record
-      await addDoc(collection(db, "users", uid, "payments"), {
-        type:            "received",
-        amount:          previousBalance,
-        paid:            paymentAmount,
-        balance:         newBalance,
-        historyBalance:  newBalance,
-        invoiceActualAmount: invActualAmt,
-        invoiceId:       inv.id,
-        invoiceNumber:   inv.invoiceNumber || `INV-${inv.id.slice(-4).toUpperCase()}`,
-        customerId:      customer.id,
-        customer:        customer.name,
-        payerName:       payForm.payerName || customer.name,
-        payerContact:    payForm.payerContact || customer.phone || "",
-        receiverName:    payForm.receiverName || "",
-        receiverContact: payForm.receiverContact || "",
-        description:     `Payment for invoice ${inv.invoiceNumber || inv.id.slice(-4).toUpperCase()} from ${customer.name}`,
-        method:          payForm.method || "cash",
-        status:          newStatus,
-        createdAt:       serverTimestamp(),
-      });
-
       setAlert({
         show: true, type: "success",
         title: "Payment Collected! 💰",
-        message: `${formatRs(paymentAmount)} collect ho gaya. New status: ${newStatus}.`,
+        message: creditAmount > 0
+          ? `${formatRs(paymentAmount)} collect ho gaya. ${formatRs(creditAmount)} customer credit mein add hua, jo next sale par automatically apply hoga.`
+          : `${formatRs(paymentAmount)} collect ho gaya. New status: ${newStatus}.`,
       });
       setPayTarget(null);
-      setPayForm({ amount: "", method: "cash", payerName: "", payerContact: "", receiverName: "", receiverContact: "" });
+      setPayForm({ amount: "", date: getLocalDateInputValue(), method: "cash", payerName: "", payerContact: "", receiverName: "", receiverContact: "" });
     } catch (err) {
       setAlert({ show: true, type: "error", title: "Payment Failed", message: err.message || "Kuch masla hua." });
     }
     setSavingPay(false);
+  }
+
+  // ── Add a sale to an existing customer invoice ────────────────────────────
+  async function handleAddSell({ date, item }) {
+    if (!addSellTarget || savingSell || !uid) return;
+    const quantity = Number(item?.qty);
+    const unitPrice = Number(item?.unitPrice);
+    const saleDate = parseLocalPaymentDate(date);
+    if (!item?.description?.trim() || !saleDate || !Number.isInteger(quantity) || quantity < 1 ||
+        !Number.isFinite(unitPrice) || unitPrice < 0) {
+      setAlert({ show: true, type: "error", title: "Invalid Sale", message: "Please check the item, quantity, price, and sale date." });
+      return;
+    }
+
+    const inv = addSellTarget;
+    const saleAmount = quantity * unitPrice;
+    const balanceBefore = getInvoiceBalance(inv, customerPayments, getVarMult);
+    const invoiceNumber = inv.invoiceNumber || `INV-${inv.id.slice(-4).toUpperCase()}`;
+    const paymentRef = doc(collection(db, "users", uid, "payments"));
+    const customerRef = doc(db, "users", uid, "customers", customer.id);
+    let creditApplied = 0;
+    let newBalance = balanceBefore + saleAmount;
+
+    setSavingSell(true);
+    try {
+      await runTransaction(db, async transaction => {
+        const customerSnapshot = await transaction.get(customerRef);
+        if (!customerSnapshot.exists()) throw new Error("The customer record could not be found.");
+        let productRef = null;
+        let product = null;
+        if (item.productId) {
+          productRef = doc(db, "users", uid, "products", item.productId);
+          const productSnapshot = await transaction.get(productRef);
+          if (!productSnapshot.exists()) {
+            throw new Error("The selected product is no longer available.");
+          }
+          product = productSnapshot.data();
+        }
+
+        const customerData = customerSnapshot.data();
+        const availableCredit = Math.max(0, Number(customerData.creditBalance) || 0);
+        creditApplied = Math.min(availableCredit, saleAmount);
+        newBalance = Math.max(0, balanceBefore + saleAmount - creditApplied);
+        const status = newBalance > 0
+          ? (Number(inv.amountPaid) > 0 || creditApplied > 0 ? "Partial" : "Unpaid")
+          : "Paid";
+
+        if (productRef && product) {
+          const variants = Array.isArray(product.variants) ? product.variants : [];
+          if (variants.length > 0) {
+            if (!item.variantId) throw new Error("Select a product variant before adding the sale.");
+            const variantIndex = variants.findIndex((variant, index) =>
+              (variant.id || `var_${index}`) === item.variantId
+            );
+            if (variantIndex < 0) throw new Error("The selected product variant is no longer available.");
+            const stock = Number(variants[variantIndex].stock) || 0;
+            if (quantity > stock) throw new Error(`Not enough stock. Only ${stock} unit(s) are available.`);
+            const updatedVariants = variants.map((variant, index) =>
+              index === variantIndex ? { ...variant, stock: stock - quantity } : variant
+            );
+            transaction.update(productRef, { variants: updatedVariants, updatedAt: serverTimestamp() });
+          } else {
+            const stock = Number(product.stock) || 0;
+            if (quantity > stock) throw new Error(`Not enough stock. Only ${stock} unit(s) are available.`);
+            transaction.update(productRef, { stock: stock - quantity, updatedAt: serverTimestamp() });
+          }
+        }
+
+        if (creditApplied > 0) {
+          transaction.update(customerRef, {
+            creditBalance: availableCredit - creditApplied,
+            updatedAt: serverTimestamp(),
+          });
+        }
+
+        transaction.set(paymentRef, {
+          type: "purchase",
+          independentPurchase: true,
+          purchaseAmount: saleAmount,
+          creditApplied,
+          amount: saleAmount,
+          paid: creditApplied,
+          balance: newBalance,
+          historyBalance: newBalance,
+          balanceBefore,
+          invoiceId: inv.id,
+          invoiceNumber,
+          customerId: customer.id,
+          customer: customer.name,
+          description: `Additional sale on invoice ${invoiceNumber}`,
+          items: [{ ...item, qty: quantity, unitPrice: String(unitPrice) }],
+          status,
+          createdAt: saleDate,
+        });
+      });
+
+      setAlert({
+        show: true,
+        type: "success",
+        title: "Sale Added",
+        message: creditApplied > 0
+          ? `${item.description} — ${formatRs(saleAmount)} added. ${formatRs(creditApplied)} customer credit applied; new balance: ${formatRs(newBalance)}.`
+          : `${item.description} — ${formatRs(saleAmount)} added to ${invoiceNumber}. New balance: ${formatRs(newBalance)}.`,
+      });
+      setAddSellTarget(null);
+    } catch (err) {
+      setAlert({ show: true, type: "error", title: "Sale Failed", message: err.message || "Could not add this sale." });
+    } finally {
+      setSavingSell(false);
+    }
   }
 
   // ── Quick Return handler (customer invoices) ──────────────────────────────
@@ -769,14 +938,16 @@ function CustomerDetail({ customer, uid, products, userDoc, onBack, onEdit, onDe
           const mergedBalance = Math.max(mergedAfterDiscount - currentAmountPaid, 0);
           const mergedStatus = mergedBalance === 0 ? "Paid" : currentAmountPaid > 0 ? "Partial" : "Unpaid";
 
-          // actualAmount with merged items (no prev bal)
-          const mergedActual = mergedItems
-            .filter(it => !isPrevBalItem(it))
-            .reduce((s, it) => s + (Number(it.qty) || 0) * getVarMult(it) * (Number(it.unitPrice) || 0), 0);
-          const mergedDiscountForActual = formData.discountType === "percent"
-            ? mergedActual * (Number(formData.discountValue) || 0) / 100
-            : Math.min(Number(formData.discountValue) || 0, mergedActual);
-          const mergedActualAfterDiscount = Math.max(mergedActual - mergedDiscountForActual, 0);
+          // ★ IMPORTANT: Keep actualAmount as ORIGINAL invoice amount (don't add new purchase)
+          // actualAmount = only the FIRST invoice items (no additional purchases)
+          // This ensures totalBusiness stat doesn't double-count additional purchases
+          // (additional purchases are tracked separately in payments collection with type: purchase)
+          const originalInvoice = custInvoices.find(invoice => invoice.id === editInv.id);
+          const originalActualAmount = getInvoiceBaseAmount(
+            { ...originalInvoice, ...formData, id: editInv.id, items: formData.items },
+            customerPayments,
+            getVarMult
+          );
 
           const mergedPayload = {
             ...payload,
@@ -784,7 +955,7 @@ function CustomerDetail({ customer, uid, products, userDoc, onBack, onEdit, onDe
             subtotal: mergedSubtotal,
             discount: mergedDiscount,
             amount: mergedAfterDiscount,
-            actualAmount: mergedActualAfterDiscount,
+            actualAmount: payload.actualAmount,
             amountPaid: currentAmountPaid,
             balance: mergedBalance,
             status: mergedStatus,
@@ -827,8 +998,11 @@ function CustomerDetail({ customer, uid, products, userDoc, onBack, onEdit, onDe
           }
 
           // Create purchase history record
-          const prevActualBalance = Math.max(0, (payload.actualAmount || actualAmountAfterDiscount) - currentAmountPaid);
-          const newActualBalance  = Math.max(0, mergedActualAfterDiscount - currentAmountPaid);
+          // Balance calculation: original actualAmount + new purchase amount
+          // (using the originalActualAmount variable defined above)
+          const previousPurchaseAmount = getInvoicePurchaseTotal(editInv.id, customerPayments);
+          const prevActualBalance = Math.max(0, originalActualAmount + previousPurchaseAmount - currentAmountPaid);
+          const newActualBalance  = Math.max(0, originalActualAmount + previousPurchaseAmount + newPurchaseAmount - currentAmountPaid);
           await addDoc(collection(db, "users", uid, "payments"), {
             type: "purchase",
             purchaseAmount: newPurchaseAmount,   // new items ka total
@@ -1145,27 +1319,85 @@ function CustomerDetail({ customer, uid, products, userDoc, onBack, onEdit, onDe
 
         // add to customer subcollection first to get the id
         const invoiceNumber = await getNextCustomerInvoiceNumber();
-        const ref = await addDoc(
-          collection(db, "users", uid, "customers", customer.id, "invoices"),
-          {
+        const ref = doc(collection(db, "users", uid, "customers", customer.id, "invoices"));
+        const customerRef = doc(db, "users", uid, "customers", customer.id);
+        const initialPaymentRef = doc(collection(db, "users", uid, "payments"));
+        let invoicePayload = payload;
+        let creditApplied = 0;
+        let cashCredit = 0;
+        await runTransaction(db, async transaction => {
+          const customerSnapshot = await transaction.get(customerRef);
+          if (!customerSnapshot.exists()) throw new Error("The customer record could not be found.");
+
+          const availableCredit = Math.max(0, Number(customerSnapshot.data().creditBalance) || 0);
+          const cashReceived = Math.max(0, Number(paid) || 0);
+          const invoiceTotal = Math.max(0, Number(afterDiscount) || 0);
+          const cashApplied = Math.min(cashReceived, invoiceTotal);
+          cashCredit = Math.max(0, cashReceived - cashApplied);
+          creditApplied = Math.min(availableCredit, invoiceTotal - cashApplied);
+          const newPaid = cashApplied + creditApplied;
+          const newBalance = Math.max(0, invoiceTotal - newPaid);
+          const newStatus = newBalance === 0 && Number(payload.amount) > 0
+            ? "Paid"
+            : newPaid > 0 ? "Partial" : "Unpaid";
+          invoicePayload = {
             ...payload,
+            amountPaid: newPaid,
+            balance: newBalance,
+            status: newStatus,
+          };
+
+          transaction.set(ref, {
+            ...invoicePayload,
             invoiceNumber,
-            originalAmountPaid: payload.amountPaid,
-            originalBalance:    payload.balance,
-            originalStatus:     payload.status,
-            originalAmount:     payload.actualAmount,
+            originalAmountPaid: 0,
+            originalBalance: newBalance,
+            originalStatus: newStatus,
+            originalAmount: payload.actualAmount,
             createdAt: serverTimestamp(),
+          });
+          if (creditApplied > 0 || cashCredit > 0) {
+            transaction.update(customerRef, {
+              creditBalance: availableCredit - creditApplied + cashCredit,
+              updatedAt: serverTimestamp(),
+            });
           }
-        );
+          if (cashReceived > 0 || creditApplied > 0) {
+            transaction.set(initialPaymentRef, {
+              type: "received",
+              amount: Number(payload.actualAmount || payload.amount) || 0,
+              paid: cashReceived,
+              appliedToInvoice: cashApplied + creditApplied,
+              creditApplied,
+              creditAmount: cashCredit,
+              balance: newBalance,
+              historyBalance: newBalance,
+              invoiceActualAmount: Number(payload.actualAmount || payload.amount) || 0,
+              invoiceId: ref.id,
+              invoiceNumber,
+              customerId: customer.id,
+              customer: payload.customerName || customer.name,
+              payerName: formData.payerName || payload.customerName || customer.name,
+              payerContact: formData.payerContact || payload.phone || customer.phone,
+              receiverName: formData.receiverName || "",
+              receiverContact: formData.receiverContact || "",
+              description: `Initial payment for invoice ${invoiceNumber} from ${customer.name}`,
+              method: formData.paymentMethod || "cash",
+              status: newStatus,
+              createdAt: serverTimestamp(),
+            });
+          }
+        });
+
         // mirror to global invoices with same id
         await updateDoc(
           doc(db, "users", uid, "invoices", ref.id),
           {
-            ...payload,
+            ...invoicePayload,
             invoiceNumber,
-            originalAmountPaid: payload.amountPaid,
-            originalBalance:    payload.balance,
-            originalStatus:     payload.status,
+            originalAmountPaid: 0,
+            originalBalance:    invoicePayload.balance,
+            originalStatus:     invoicePayload.status,
             originalAmount:     payload.actualAmount,
             createdAt: serverTimestamp(),
           }
@@ -1174,40 +1406,16 @@ function CustomerDetail({ customer, uid, products, userDoc, onBack, onEdit, onDe
           await setDoc(
             doc(db, "users", uid, "invoices", ref.id),
             {
-              ...payload,
+              ...invoicePayload,
               invoiceNumber,
-              originalAmountPaid: payload.amountPaid,
-              originalBalance:    payload.balance,
-              originalStatus:     payload.status,
+              originalAmountPaid: 0,
+              originalBalance:    invoicePayload.balance,
+              originalStatus:     invoicePayload.status,
               originalAmount:     payload.actualAmount,
               createdAt: serverTimestamp(),
             }
           );
         });
-
-        // ── Create initial payment record if amountPaid > 0 at invoice creation ──
-        if (Number(payload.amountPaid) > 0) {
-          await addDoc(collection(db, "users", uid, "payments"), {
-            type:            "received",
-            amount:          Number(payload.actualAmount || payload.amount) || 0,
-            paid:            Number(payload.amountPaid),
-            balance:         Number(payload.balance) || 0,
-            historyBalance:  Number(payload.balance) || 0,
-            invoiceActualAmount: Number(payload.actualAmount || payload.amount) || 0,
-            invoiceId:       ref.id,
-            invoiceNumber:   invoiceNumber,
-            customerId:      customer.id,
-            customer:        payload.customerName || customer.name,
-            payerName:       formData.payerName || payload.customerName || customer.name,
-            payerContact:    formData.payerContact || payload.phone || customer.phone,
-            receiverName:    formData.receiverName || "",
-            receiverContact: formData.receiverContact || "",
-            description:     `Initial payment for invoice ${invoiceNumber} from ${customer.name}`,
-            method:          formData.paymentMethod || "cash",
-            status:          payload.status,
-            createdAt:       serverTimestamp(),
-          });
-        }
 
         // Only show alert if no email will be sent
         const createEmailAddr = formData.email || customer.email;
@@ -1216,7 +1424,9 @@ function CustomerDetail({ customer, uid, products, userDoc, onBack, onEdit, onDe
             show: true,
             type: "success",
             title: "Invoice Created! 🧾",
-            message: `New invoice for ${customer.name} has been created successfully.`,
+            message: creditApplied > 0
+              ? `New invoice for ${customer.name} created. ${formatRs(creditApplied)} customer credit applied automatically.`
+              : `New invoice for ${customer.name} has been created successfully.`,
           });
         }
 
@@ -1224,7 +1434,7 @@ function CustomerDetail({ customer, uid, products, userDoc, onBack, onEdit, onDe
         if (createEmailAddr?.trim()) {
           onEmailConfirm({
             show: true,
-            invoice: { ...payload, id: ref.id, email: createEmailAddr },
+            invoice: { ...invoicePayload, id: ref.id, email: createEmailAddr },
             isUpdate: false,
             documentType: "invoice"
           });
@@ -1361,7 +1571,9 @@ function CustomerDetail({ customer, uid, products, userDoc, onBack, onEdit, onDe
       address:              inv.address || "",
       phone:                inv.phone || customer.phone || "",
       email:                inv.email || customer.email || "",
-      items:                inv.items?.length ? inv.items : [{ description: "", qty: 1, unitPrice: "", productId: "" }],
+      items:                inv.items?.length
+        ? getInvoiceOriginalItems(inv, customerPayments)
+        : [{ description: "", qty: 1, unitPrice: "", productId: "" }],
       discountType:         inv.discountType || "percent",
       discountValue:        inv.discountValue != null ? String(inv.discountValue) : "",
       amountPaid:           inv.amountPaid != null ? String(inv.amountPaid) : "",
@@ -1492,12 +1704,13 @@ function CustomerDetail({ customer, uid, products, userDoc, onBack, onEdit, onDe
       </div>
 
       {/* stats */}
-      <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+      <div className="grid grid-cols-2 lg:grid-cols-5 gap-3">
         {[
           { label: "Total Business", val: formatRs(totalBusiness), icon: "💼", color: "#fff"     },
           { label: "Total Paid",     val: formatRs(totalPaid),     icon: "✅", color: "#34d399"  },
           { label: "Balance Due",    val: formatRs(totalBalance),  icon: "⏳",
             color: totalBalance > 0 ? "#f87171" : "#34d399" },
+          { label: "Customer Credit", val: formatRs(customerCreditBalance), icon: "💳", color: "#34d399" },
           { label: "Invoices",       val: `${custInvoices.length} · ${paidCount} paid`, icon: "🧾", color: "#60A5FA" },
         ].map(s => (
           <div key={s.label} className="rounded-2xl p-4" style={cardS}>
@@ -1527,6 +1740,17 @@ function CustomerDetail({ customer, uid, products, userDoc, onBack, onEdit, onDe
             style={{ background: "linear-gradient(135deg,#F59E0B,#D97706)", color: "#000" }}>
             Generate Invoice →
           </button>
+        </div>
+      )}
+      {customerCreditBalance > 0 && (
+        <div className="rounded-2xl px-5 py-4"
+          style={{ background: "rgba(52,211,153,0.06)", border: "1px solid rgba(52,211,153,0.2)" }}>
+          <p className="text-sm font-bold text-emerald-400">
+            Customer Credit: {formatRs(customerCreditBalance)}
+          </p>
+          <p className="text-xs text-gray-500 mt-0.5">
+            This credit will be automatically applied to the next sale or invoice.
+          </p>
         </div>
       )}
 
@@ -1614,18 +1838,16 @@ function CustomerDetail({ customer, uid, products, userDoc, onBack, onEdit, onDe
             {custInvoices.map(inv => {
               // Actual purchase amount — exclude "Previous Balance · INV-" carry-forward items
               const isPrevBalItem = it => (it.description || "").startsWith("Previous Balance · INV-");
-              const displayAmount = inv.actualAmount != null
-                ? Number(inv.actualAmount)
-                : (inv.items || [])
-                    .filter(it => !isPrevBalItem(it))
-                    .reduce((s, it) => s + (Number(it.qty) || 0) * getVarMult(it) * (Number(it.unitPrice) || 0), 0)
-                  || Number(inv.amount) || 0;
-              const amtPaid = Number(inv.amountPaid) || 0;
+              const displayAmount =
+                getInvoiceBaseAmount(inv, customerPayments, getVarMult) +
+                getInvoicePurchaseTotal(inv.id, customerPayments);
+              const amtPaid = (Number(inv.amountPaid) || 0) +
+                getInvoicePurchaseCreditApplied(inv.id, customerPayments);
               // Include goods returns from payments for accurate balance
               const invReturnsTotal = customerPayments
                 .filter(p => p.type === "return" && p.invoiceId === inv.id)
                 .reduce((s, p) => s + (Number(p.returnAmount) || 0), 0);
-              const displayBalance = Math.max(0, displayAmount - amtPaid - invReturnsTotal);
+              const displayBalance = getInvoiceBalance(inv, customerPayments, getVarMult);
 
               // Recalculate status from actualAmount — don't trust stored status (may be stale)
               const effectiveStatus = displayBalance === 0 && displayAmount > 0
@@ -1664,7 +1886,7 @@ function CustomerDetail({ customer, uid, products, userDoc, onBack, onEdit, onDe
                     <button onClick={() => {
                         setOpenMenuId(null);
                         const invReturns = customerPayments.filter(p => p.type === "return" && p.invoiceId === inv.id);
-                        setEditInv({ id: inv.id, form: docToForm(inv, invReturns) });
+                        setEditInv({ id: inv.id, invoiceNumber: inv.invoiceNumber, form: docToForm(inv, invReturns) });
                         setShowInvModal(true);
                       }}
                       className="w-full flex items-center gap-2.5 px-4 py-2.5 text-left text-sm font-semibold transition-colors hover:bg-white/[0.05]"
@@ -1677,11 +1899,21 @@ function CustomerDetail({ customer, uid, products, userDoc, onBack, onEdit, onDe
                       🔒 Edit
                     </div>
                   )}
+                  {canEdit && (
+                    <button onClick={() => {
+                        setOpenMenuId(null);
+                        setAddSellTarget(inv);
+                      }}
+                      className="w-full flex items-center gap-2.5 px-4 py-2.5 text-left text-sm font-semibold transition-colors hover:bg-white/[0.05]"
+                      style={{ color: "#f59e0b" }}>
+                      🛍️ Add Sell
+                    </button>
+                  )}
                   {/* Pay — only when balance > 0 */}
                   {displayBalance > 0 && (
                     <button onClick={() => {
                         setOpenMenuId(null);
-                        setPayForm({ amount: "", method: "cash", payerName: customer.name || "", payerContact: customer.phone || "", receiverName: "", receiverContact: "" });
+                        setPayForm({ amount: "", date: getLocalDateInputValue(), method: "cash", payerName: customer.name || "", payerContact: customer.phone || "", receiverName: "", receiverContact: "" });
                         setPayTarget(inv);
                       }}
                       className="w-full flex items-center gap-2.5 px-4 py-2.5 text-left text-sm font-semibold transition-colors hover:bg-white/[0.05]"
@@ -1948,20 +2180,27 @@ function CustomerDetail({ customer, uid, products, userDoc, onBack, onEdit, onDe
       </div>
     )}
 
+    {/* ── Add Sell Modal ── */}
+    {addSellTarget && (
+      <CustomerAddSellModal
+        products={products || []}
+        defaultDate={getLocalDateInputValue()}
+        availableCredit={customerCreditBalance}
+        saving={savingSell}
+        onClose={() => setAddSellTarget(null)}
+        onSave={handleAddSell}
+      />
+    )}
+
     {/* ── Quick Pay Modal ── */}
     {payTarget && (() => {
       const inv = payTarget;
-      const isPrevBalItem = it => (it.description || "").startsWith("Previous Balance · INV-");
-      const invActualAmt  = inv.actualAmount != null
-        ? Number(inv.actualAmount)
-        : (inv.items || []).filter(it => !isPrevBalItem(it))
-            .reduce((s, it) => s + (Number(it.qty) || 0) * getVarMult(it) * (Number(it.unitPrice) || 0), 0)
-          || Number(inv.amount) || 0;
-      const currentPaid = Number(inv.amountPaid) || 0;
-      const maxPayable  = Math.max(0, invActualAmt - currentPaid);
+      const maxPayable  = getInvoiceBalance(inv, customerPayments, getVarMult);
       const payAmt      = Number(payForm.amount) || 0;
       const newBal      = Math.max(0, maxPayable - payAmt);
+      const newCredit   = Math.max(0, payAmt - maxPayable);
       const num         = inv.id.slice(-4).toUpperCase();
+      const paymentStatus = maxPayable === 0 ? "Paid" : Number(inv.amountPaid) > 0 ? "Partial" : "Unpaid";
 
       return (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4"
@@ -1994,7 +2233,7 @@ function CustomerDetail({ customer, uid, products, userDoc, onBack, onEdit, onDe
                 </div>
                 <span className="text-[10px] font-bold px-2.5 py-1 rounded-full"
                   style={{ background: "rgba(248,113,113,0.12)", color: "#f87171", border: "1px solid rgba(248,113,113,0.3)" }}>
-                  {inv.status || "Unpaid"}
+                  {paymentStatus}
                 </span>
               </div>
 
@@ -2016,17 +2255,23 @@ function CustomerDetail({ customer, uid, products, userDoc, onBack, onEdit, onDe
                   style={{ background: "rgba(255,255,255,0.05)", border: "1.5px solid rgba(255,255,255,0.1)" }} />
               </div>
 
+              {/* Payment date */}
+              <div>
+                <label className="block text-[10px] font-bold uppercase tracking-widest text-gray-500 mb-1.5">Payment Date</label>
+                <input type="date" required value={payForm.date}
+                  onChange={e => setPayForm(p => ({ ...p, date: e.target.value }))}
+                  className="w-full rounded-xl text-white text-sm outline-none px-3 py-2.5"
+                  style={{ colorScheme: "dark", background: "rgba(255,255,255,0.05)", border: "1.5px solid rgba(255,255,255,0.1)" }} />
+              </div>
+
               {/* Amount */}
               <div>
                 <label className="block text-[10px] font-bold uppercase tracking-widest text-gray-500 mb-1.5">
-                  Payment Amount (Max: {formatRs(maxPayable)})
+                  Payment Amount
                 </label>
-                <input type="number" inputMode="decimal" min="0" max={maxPayable} placeholder="0"
+                <input type="number" inputMode="decimal" min="0" placeholder="0"
                   value={payForm.amount}
-                  onChange={e => {
-                    const v = Number(e.target.value) || 0;
-                    if (v <= maxPayable) setPayForm(p => ({ ...p, amount: e.target.value }));
-                  }}
+                  onChange={e => setPayForm(p => ({ ...p, amount: e.target.value }))}
                   className="w-full rounded-xl text-white text-sm outline-none px-3 py-2.5 text-right font-bold"
                   style={{ background: "rgba(52,211,153,0.05)", border: `1.5px solid ${payAmt > 0 ? "rgba(52,211,153,0.4)" : "rgba(255,255,255,0.1)"}` }} />
               </div>
@@ -2059,6 +2304,11 @@ function CustomerDetail({ customer, uid, products, userDoc, onBack, onEdit, onDe
                     Amount: <span className="text-white font-bold">{formatRs(payAmt)}</span>
                     &nbsp;·&nbsp; New Balance: <span className="font-bold" style={{ color: newBal > 0 ? "#f87171" : "#34d399" }}>{formatRs(newBal)}</span>
                   </p>
+                  {newCredit > 0 && (
+                    <p className="text-xs text-emerald-400 mt-1">
+                      Extra {formatRs(newCredit)} will be saved as customer credit for the next sale.
+                    </p>
+                  )}
                 </div>
               )}
 
@@ -2425,21 +2675,26 @@ function CustomerHistoryModal({ customer, invoices, payments, onClose, userDoc, 
   // Calculate totals — always from invoices (source of truth)
   // For totalInvoiced: use actualAmount (excludes prev balance carry-forward items)
   function getActualAmount(inv) {
-    if (inv.actualAmount != null) return Number(inv.actualAmount);
-    if (inv.originalAmount != null) return Number(inv.originalAmount);
-    const isPrevBal = (desc) => (desc || "").startsWith("Previous Balance · INV-");
-    return (inv.items || [])
-      .filter(it => !isPrevBal(it.description))
-      .reduce((s, it) => s + (Number(it.qty) || 0) * getVarMult(it) * (Number(it.unitPrice) || 0), 0)
-      || Number(inv.amount) || 0;
+    return getInvoiceBaseAmount(inv, payments, getVarMult);
   }
   const totalInvoices  = invoices.length;
   const totalPayments  = payments.filter(p => p.type !== "purchase" && p.type !== "return").length;
   const totalPurchases = payments.filter(p => p.type === "purchase").length;
   const totalReturns   = payments.filter(p => p.type === "return").length;
-  const totalInvoiced  = invoices.reduce((sum, inv) => sum + getActualAmount(inv), 0);
-  const totalPaid      = invoices.reduce((sum, inv) => sum + (Number(inv.amountPaid) || 0), 0);
-  const totalBalance   = invoices.reduce((sum, inv) => sum + (Number(inv.balance) || 0), 0);
+  const totalInvoiced  = invoices.reduce(
+    (sum, inv) => sum + getActualAmount(inv) + getInvoicePurchaseTotal(inv.id, payments),
+    0
+  );
+  const totalPaid      = invoices.reduce((sum, inv) => sum + (Number(inv.amountPaid) || 0), 0) +
+    payments.reduce((sum, payment) =>
+      sum + (payment.type === "received"
+        ? (Number(payment.creditAmount) || 0) - (Number(payment.creditApplied) || 0)
+        : 0),
+    0);
+  const totalBalance   = invoices.reduce(
+    (sum, inv) => sum + getInvoiceBalance(inv, payments, getVarMult),
+    0
+  );
   
   // Pre-compute running balance for return rows per invoice (stored historyBalance may be stale)
   const returnRunningBalances = {};
@@ -2517,7 +2772,7 @@ function CustomerHistoryModal({ customer, invoices, payments, onClose, userDoc, 
         </div>
         
         {/* Summary Stats */}
-        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2 p-3 sm:p-4 border-b border-white/10">
+        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-7 gap-2 p-3 sm:p-4 border-b border-white/10">
           {[
             { label: "Invoices",   value: totalInvoices,           icon: "🧾", color: "#60A5FA" },
             { label: "Invoiced",   value: formatRs(totalInvoiced), icon: "💼", color: "#F59E0B" },
@@ -2525,6 +2780,7 @@ function CustomerHistoryModal({ customer, invoices, payments, onClose, userDoc, 
             { label: "Returns",    value: totalReturns,            icon: "↩️", color: "#f87171" },
             { label: "Total Paid", value: formatRs(totalPaid),     icon: "✅", color: "#10b981" },
             { label: "Balance",    value: formatRs(totalBalance),  icon: "⏳", color: totalBalance > 0 ? "#f87171" : "#34d399" },
+            { label: "Customer Credit", value: formatRs(customer.creditBalance), icon: "💳", color: "#34d399" },
           ].map((stat, i) => (
             <div key={i} className="rounded-lg p-2.5 sm:p-3" style={{ background: "rgba(255,255,255,0.03)", border: "1px solid rgba(255,255,255,0.08)" }}>
               <div className="flex items-center gap-1 mb-1">
@@ -2591,7 +2847,22 @@ function CustomerHistoryModal({ customer, invoices, payments, onClose, userDoc, 
             </div>
           ) : (
             <div className="space-y-3">
-              {filtered.map((item, idx) => (
+              {filtered.map((item, idx) => {
+                const invoiceBalance = item.type === "invoice"
+                  ? getInvoiceBalance(item.data, payments, getVarMult)
+                  : 0;
+                const invoiceAmount = item.type === "invoice"
+                  ? getInvoiceBaseAmount(item.data, payments, getVarMult) +
+                    getInvoicePurchaseTotal(item.data.id, payments)
+                  : 0;
+                const invoicePaid = item.type === "invoice"
+                  ? (Number(item.data.amountPaid) || 0) +
+                    getInvoicePurchaseCreditApplied(item.data.id, payments)
+                  : 0;
+                const invoiceStatus = invoiceBalance === 0 && invoiceAmount > 0
+                  ? "Paid"
+                  : invoicePaid > 0 ? "Partial" : "Unpaid";
+                return (
                 <div key={idx} 
                   className="group relative rounded-lg p-4 transition-all duration-300 hover:scale-[1.01]"
                   style={{ 
@@ -2645,14 +2916,14 @@ function CustomerHistoryModal({ customer, invoices, payments, onClose, userDoc, 
                               </p>
                               <span className="text-[10px] font-bold px-2 py-0.5 rounded-full"
                                 style={{ 
-                                  background: item.data.status === "Paid" ? "rgba(52,211,153,0.1)" : 
-                                             item.data.status === "Partial" ? "rgba(251,191,36,0.1)" : "rgba(248,113,113,0.1)",
-                                  color: item.data.status === "Paid" ? "#34d399" : 
-                                         item.data.status === "Partial" ? "#fbbf24" : "#f87171",
-                                  border: `1px solid ${item.data.status === "Paid" ? "rgba(52,211,153,0.25)" : 
-                                                       item.data.status === "Partial" ? "rgba(251,191,36,0.25)" : "rgba(248,113,113,0.25)"}`
+                                  background: invoiceStatus === "Paid" ? "rgba(52,211,153,0.1)" :
+                                             invoiceStatus === "Partial" ? "rgba(251,191,36,0.1)" : "rgba(248,113,113,0.1)",
+                                  color: invoiceStatus === "Paid" ? "#34d399" :
+                                         invoiceStatus === "Partial" ? "#fbbf24" : "#f87171",
+                                  border: `1px solid ${invoiceStatus === "Paid" ? "rgba(52,211,153,0.25)" :
+                                                       invoiceStatus === "Partial" ? "rgba(251,191,36,0.25)" : "rgba(248,113,113,0.25)"}`
                                 }}>
-                                {item.data.status}
+                                {invoiceStatus}
                               </span>
                             </div>
                             <p className="text-gray-400 text-xs mb-2">
@@ -2667,15 +2938,14 @@ function CustomerHistoryModal({ customer, invoices, payments, onClose, userDoc, 
                                 Purchase: <span className="text-amber-400">{formatRs(getActualAmount(item.data))}</span>
                               </span>
                               <span className="text-white font-semibold">
-                                Paid: <span className={Number(item.data.amountPaid) > 0 ? "text-green-400" : "text-gray-500"}>
-                                  {Number(item.data.amountPaid) > 0 ? formatRs(item.data.amountPaid) : "No payment yet"}
+                                Paid: <span className={invoicePaid > 0 ? "text-green-400" : "text-gray-500"}>
+                                {invoicePaid > 0 ? formatRs(invoicePaid) : "No payment yet"}
                                 </span>
                               </span>
                               <span className="text-white font-semibold">
-                                Balance: <span style={{ color: Math.max(0, getActualAmount(item.data) - (Number(item.data.amountPaid) || 0)) > 0 ? "#f87171" : "#34d399" }}>
+                              Balance: <span style={{ color: invoiceBalance > 0 ? "#f87171" : "#34d399" }}>
                                   {(() => {
-                                    const actBal = Math.max(0, getActualAmount(item.data) - (Number(item.data.amountPaid) || 0));
-                                    return actBal > 0 ? formatRs(actBal) : "Cleared ✓";
+                                  return invoiceBalance > 0 ? formatRs(invoiceBalance) : "Cleared ✓";
                                   })()}
                                 </span>
                               </span>
@@ -2685,18 +2955,35 @@ function CustomerHistoryModal({ customer, invoices, payments, onClose, userDoc, 
                           <>
                             <div className="flex items-center gap-2 mb-1">
                               <p className="text-white text-sm font-bold">
-                                {item.data.type === "purchase" ? "🛍️ Additional Purchase" : item.data.type === "return" ? "↩️ Goods Return" : "💰 Payment Received"}
+                                {item.data.type === "purchase"
+                                  ? "🛍️ Additional Purchase"
+                                  : item.data.type === "return"
+                                    ? "↩️ Goods Return"
+                                    : Number(item.data.creditApplied) > 0 && !(Number(item.data.paid) > 0)
+                                      ? "💳 Customer Credit Applied"
+                                      : Number(item.data.creditAmount) > 0
+                                        ? "💰 Payment · Credit Added"
+                                        : "💰 Payment Received"}
                               </p>
                             </div>
                             <p className="text-gray-400 text-xs mb-2">
                               📅 {formatDate(item.date)}
-                              {item.data.invoiceNumber && ` · Ref: ${item.data.invoiceNumber}`}
+                              {(() => {
+                                const linkedInvoice = invoices.find(invoice => invoice.id === item.data.invoiceId);
+                                const invoiceNumber = linkedInvoice?.invoiceNumber || item.data.invoiceNumber;
+                                return invoiceNumber ? ` · Ref: ${invoiceNumber}` : "";
+                              })()}
                             </p>
                             {item.data.type === "purchase" ? (
                               <div className="flex flex-wrap gap-3 text-xs">
                                 <span className="text-white font-semibold">
                                   Purchased: <span className="text-amber-400">{formatRs(item.data.purchaseAmount)}</span>
                                 </span>
+                                {Number(item.data.creditApplied) > 0 && (
+                                  <span className="text-white font-semibold">
+                                    Credit applied: <span className="text-emerald-400">{formatRs(item.data.creditApplied)}</span>
+                                  </span>
+                                )}
                                 <span className="text-white font-semibold">
                                   New Balance: <span style={{ color: Number(item.data.historyBalance ?? item.data.balance) > 0 ? "#f87171" : "#34d399" }}>
                                     {formatRs(item.data.historyBalance ?? item.data.balance)}
@@ -2734,6 +3021,16 @@ function CustomerHistoryModal({ customer, invoices, payments, onClose, userDoc, 
                                 <span className="text-white font-semibold">
                                   Paid: <span className="text-green-400">{formatRs(item.data.paid ?? item.data.amount)}</span>
                                 </span>
+                                {Number(item.data.creditAmount) > 0 && (
+                                  <span className="text-white font-semibold">
+                                    Credit added: <span className="text-emerald-400">{formatRs(item.data.creditAmount)}</span>
+                                  </span>
+                                )}
+                                {Number(item.data.creditApplied) > 0 && (
+                                  <span className="text-white font-semibold">
+                                    Credit applied: <span className="text-emerald-400">{formatRs(item.data.creditApplied)}</span>
+                                  </span>
+                                )}
                                 <span className="text-white font-semibold">
                                   Balance After: <span style={{ color: Number(item.data.historyBalance ?? item.data.balance) > 0 ? "#f87171" : "#34d399" }}>
                                     {(() => {
@@ -2762,7 +3059,8 @@ function CustomerHistoryModal({ customer, invoices, payments, onClose, userDoc, 
                     </div>
                   </div>
                 </div>
-              ))}
+                );
+              })}
             </div>
           )}
         </div>
@@ -2877,24 +3175,14 @@ export default function CustomersView({ uid, customers, invoices, loading, produ
   // ── Real-time balance per customer from subcollection (same source as CustomerDetail) ──
   useEffect(() => {
     if (!uid || customers.length === 0) return;
-    const isPrevBalItem = it => (it.description || "").startsWith("Previous Balance · INV-");
 
     const unsubs = customers.map(c => {
       let custInvs = [];
       let custPays = [];
 
       function recalc() {
-        // Exact same logic as CustomerDetail.getActualBalance + totalBalance
         const balance = custInvs.reduce((s, inv) => {
-          const actualAmt = inv.actualAmount != null
-            ? Number(inv.actualAmount)
-            : (inv.items || [])
-                .filter(it => !isPrevBalItem(it))
-                .reduce((a, it) => a + (Number(it.qty) || 0) * (Number(it.unitPrice) || 0), 0);
-          const invReturnsTotal = custPays
-            .filter(p => p.type === "return" && p.invoiceId === inv.id)
-            .reduce((sum, p) => sum + (Number(p.returnAmount) || 0), 0);
-          return s + Math.max(0, actualAmt - (Number(inv.amountPaid) || 0) - invReturnsTotal);
+          return s + getInvoiceBalance(inv, custPays, getVarMult);
         }, 0);
         setCustomerBalances(prev => ({ ...prev, [c.id]: { balance, invoiceCount: custInvs.length } }));
       }

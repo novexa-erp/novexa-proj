@@ -1,6 +1,7 @@
 "use client";
 import { useRef, useState, useEffect } from "react";
 import { formatRs } from "./InvoiceModal";
+import { getInvoiceBaseAmount, getInvoiceOriginalItems, getInvoicePurchaseTotal } from "./customerInvoiceUtils";
 import EmailConfirmationDialog from "./EmailConfirmationDialog";
 import { generateInvoicePdfBase64, sendInvoiceEmail } from "@/lib/emailUtils";
 
@@ -48,14 +49,13 @@ export function InvoiceTemplateForEmail({ inv, userDoc, payments = [] }) {
 }
 
 function InvoiceTemplate({ inv, userDoc, payments = [], customerTotalBalance = null }) {
-  const isPrevBalItem = it => (it.description || "").startsWith("Previous Balance · INV-");
+  const isPrevBalItem = it => (it.description || "").startsWith("Previous Balance");
 
-  // Separate items: prev balance entries, original real items, purchase additions (from payments)
+  // Separate items: previous balance, original invoice items, and later purchases.
   const prevBalItems  = (inv.items || []).filter(it => isPrevBalItem(it));
-  const originalItems = (inv.items || []).filter(it => !isPrevBalItem(it));
-
-  // Purchase history records (type=purchase)
   const purchaseRecords = payments.filter(p => p.type === "purchase");
+  const originalItems = getInvoiceOriginalItems(inv, payments)
+    .filter(it => !isPrevBalItem(it));
   // Return records — primary source: inv._pastReturns (always has qty/rate/returnAmount)
   // Fallback: payments collection (type=return) for backward compat
   const pastReturnsArr  = (inv._pastReturns || []).filter(r => r.returnAmount > 0 || r.qty > 0);
@@ -75,15 +75,18 @@ function InvoiceTemplate({ inv, userDoc, payments = [], customerTotalBalance = n
   // Payment records (type=received)
   const paymentRecords  = payments.filter(p => p.type === "received" || (p.type !== "purchase" && p.type !== "return"));
 
-  // Subtotal only from items on the invoice (full, for display in items table)
-  const subtotal = (inv.items || []).reduce(
-    (s, it) => {
-      const varMult = getVariantMultiplier(it.variantLabel, !!it.productId);
-      return s + (Number(it.qty) || 0) * varMult * (Number(it.unitPrice) || 0);
-    }, 0
-  );
+  const getItemTotal = it =>
+    (Number(it.qty) || 0) *
+    getVariantMultiplier(it.variantLabel, !!it.productId) *
+    (Number(it.unitPrice) || 0);
+  const previousBalanceSubtotal = prevBalItems.reduce((sum, item) => sum + getItemTotal(item), 0);
+  const purchaseTotal = getInvoicePurchaseTotal(inv.id, payments);
+  const subtotal = previousBalanceSubtotal + originalItems.reduce(
+    (sum, item) => sum + getItemTotal(item),
+    0
+  ) + purchaseTotal;
 
-  // Actual amounts — excluding previous balance carry-forward items
+  // Discounts apply to invoice products, not a carried-forward balance or later purchases.
   const actualSubtotal = originalItems.reduce(
     (s, it) => {
       const varMult = getVariantMultiplier(it.variantLabel, !!it.productId);
@@ -93,9 +96,11 @@ function InvoiceTemplate({ inv, userDoc, payments = [], customerTotalBalance = n
   const actualDiscount = inv.discountType === "percent"
     ? actualSubtotal * (Number(inv.discountValue) || 0) / 100
     : Math.min(Number(inv.discountValue) || 0, actualSubtotal);
-  const actualAmount = inv.actualAmount != null
-    ? Number(inv.actualAmount)
-    : Math.max(actualSubtotal - actualDiscount, 0);
+  const actualAmount = getInvoiceBaseAmount(
+    inv,
+    payments,
+    item => getVariantMultiplier(item.variantLabel, !!item.productId)
+  ) + purchaseTotal;
   const amountPaid    = Number(inv.amountPaid) || 0;
   // goodsReturn — _pastReturns for direct invoices, payments collection for customer invoices
   const goodsReturn   = (inv._pastReturns || []).length > 0
@@ -272,15 +277,8 @@ function InvoiceTemplate({ inv, userDoc, payments = [], customerTotalBalance = n
 
           {/* Original real items */}
           {originalItems.map((it, idx) => {
-            const additionalQty = purchaseRecords.reduce((sum, pr) => {
-              const found = (pr.items || []).find(
-                pi => pi.description === it.description && (pi.productId === it.productId || !pi.productId)
-              );
-              return sum + (found ? Number(found.qty) || 0 : 0);
-            }, 0);
-            const originalQty = Math.max(1, (Number(it.qty) || 1) - additionalQty);
             const varMult     = getVariantMultiplier(it.variantLabel, !!it.productId);
-            const lineTotal   = originalQty * varMult * (Number(it.unitPrice) || 0);
+            const lineTotal   = (Number(it.qty) || 0) * varMult * (Number(it.unitPrice) || 0);
             const rowNum      = prevBalItems.length + idx + 1;
 
             // Variant info — from inventory variant or custom variantLabel
@@ -298,7 +296,7 @@ function InvoiceTemplate({ inv, userDoc, payments = [], customerTotalBalance = n
                 {/* <td style={{ padding: "8px 8px", fontSize: 11, color: "#6b7280", whiteSpace: "nowrap" }}>
                   {variantUnit ? `per ${variantUnit}` : "—"}
                 </td> */}
-                <td style={{ padding: "8px 8px", textAlign: "left", fontSize: 11 }}>{originalQty}</td>
+                <td style={{ padding: "8px 8px", textAlign: "left", fontSize: 11 }}>{it.qty}</td>
                 <td style={{ padding: "8px 8px", textAlign: "right", fontSize: 11, whiteSpace: "nowrap" }}>{formatRs(it.unitPrice)}</td>
                 <td style={{ padding: "8px 8px", textAlign: "right", fontSize: 12, fontWeight: 600, whiteSpace: "nowrap" }}>{formatRs(lineTotal)}</td>
               </tr>
@@ -339,7 +337,7 @@ function InvoiceTemplate({ inv, userDoc, payments = [], customerTotalBalance = n
       <div style={{ display: "flex", justifyContent: "flex-end", marginBottom: 28 }}>
         <div style={{ minWidth: 260 }}>
           {[
-            { label: "Subtotal",    val: formatRs(actualSubtotal),              bold: false, color: "#374151" },
+            { label: "Subtotal",    val: formatRs(subtotal),                    bold: false, color: "#374151" },
             { label: `Discount${inv.discountType === "percent" ? ` (${inv.discountValue || 0}%)` : ""}`,
               val: `- ${formatRs(actualDiscount || 0)}`,                        bold: false, color: "#d97706" },
           ].map(r => (

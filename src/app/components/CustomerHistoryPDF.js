@@ -1,5 +1,11 @@
 "use client";
-import { useRef, useState, useEffect } from "react";
+import { useRef, useState, useEffect, useSyncExternalStore } from "react";
+import { createPortal } from "react-dom";
+import {
+  getInvoiceBalance,
+  getInvoiceBaseAmount,
+  getInvoicePurchaseTotal,
+} from "./customerInvoiceUtils";
 
 // ── helpers ───────────────────────────────────────────────────────────────────
 function formatRs(n) {
@@ -27,28 +33,174 @@ function fmtDate(ts) {
 function initials(name) {
   return (name || "?").split(" ").map(w => w[0]).join("").toUpperCase().slice(0, 2);
 }
+function getHistoryVariantMultiplier(item) {
+  if (item.productId) return 1;
+  const parsed = parseFloat(item.variantLabel);
+  return !isNaN(parsed) && parsed > 0 ? parsed : 1;
+}
+function getCarriedForwardInvoiceIds(invoices) {
+  const carriedForwardIds = new Set();
+  invoices.forEach(invoice => {
+    (invoice.items || []).forEach(item => {
+      const description = item.description || "";
+      if (!description.startsWith("Previous Balance · INV-")) return;
+      const suffix = description.replace("Previous Balance · INV-", "").trim().slice(0, 4).toUpperCase();
+      const matched = invoices.find(candidate => (candidate.id || "").slice(-4).toUpperCase() === suffix);
+      if (matched) carriedForwardIds.add(matched.id);
+    });
+  });
+  return carriedForwardIds;
+}
+function getLegacyCreditAmount(payment, balanceBeforePayment) {
+  if (payment.type !== "received" || Number(payment.creditAmount) > 0) return 0;
+  const paid = Number(payment.paid);
+  if (!Number.isFinite(paid) || paid <= balanceBeforePayment) return 0;
+  return paid - balanceBeforePayment;
+}
+function getHistoryLedger(invoices, payments) {
+  const effectiveInvoices = invoices.map(invoice => ({ ...invoice }));
+  const invoicesById = new Map(effectiveInvoices.map(invoice => [invoice.id, invoice]));
+  const effectivePayments = payments.map(payment => ({ ...payment }));
+  const legacyCreditByInvoice = new Map();
+  let unspentLegacyCredit = 0;
+  const events = [
+    ...effectiveInvoices.map(data => ({ kind: "invoice", data })),
+    ...effectivePayments.map(data => ({ kind: "payment", data })),
+  ].sort((a, b) => {
+    const aDate = a.data.createdAt?.toDate
+      ? a.data.createdAt.toDate().getTime()
+      : new Date(a.data.createdAt || 0).getTime();
+    const bDate = b.data.createdAt?.toDate
+      ? b.data.createdAt.toDate().getTime()
+      : new Date(b.data.createdAt || 0).getTime();
+    if (aDate !== bDate) return aDate - bDate;
+    const order = event => event.kind === "invoice"
+      ? 0
+      : event.data.type === "received" ? 1 : event.data.type === "purchase" ? 2 : 3;
+    return order(a) - order(b);
+  });
+  let runningBalance = 0;
+
+  events.forEach(event => {
+    const data = event.data;
+    if (event.kind === "invoice") {
+      const invoiceAmount = getInvoiceBaseAmount(data, effectivePayments, getHistoryVariantMultiplier);
+      runningBalance = Math.max(
+        0,
+        runningBalance + invoiceAmount - (Number(data.originalAmountPaid) || 0)
+      );
+    } else if (data.type === "received") {
+      const rawCredit = getLegacyCreditAmount(data, runningBalance);
+      const sourceInvoice = invoicesById.get(data.invoiceId) ||
+        effectiveInvoices.find(invoice => invoice.invoiceNumber && invoice.invoiceNumber === data.invoiceNumber);
+      if (rawCredit > 0 && sourceInvoice) {
+        const appliedToInvoice = Math.min(Number(data.paid) || 0, runningBalance);
+        const creditAmount = Math.max(0, (Number(data.paid) || 0) - appliedToInvoice);
+        data.invoiceId = sourceInvoice.id;
+        data.creditAmount = creditAmount;
+        data.appliedToInvoice = appliedToInvoice;
+        legacyCreditByInvoice.set(
+          sourceInvoice.id,
+          (legacyCreditByInvoice.get(sourceInvoice.id) || 0) + creditAmount
+        );
+        unspentLegacyCredit += creditAmount;
+        runningBalance = Math.max(0, runningBalance - appliedToInvoice);
+      } else {
+        const appliedAmount = data.appliedToInvoice != null
+          ? Number(data.appliedToInvoice) || 0
+          : Number(data.creditAmount) > 0
+            ? Math.max(0, (Number(data.paid) || 0) - Number(data.creditAmount))
+            : Number(data.paid) || Number(data.amount) || 0;
+        runningBalance = Math.max(0, runningBalance - appliedAmount);
+      }
+    } else if (data.type === "return") {
+      runningBalance = Math.max(0, runningBalance - (Number(data.returnAmount) || 0));
+    } else if (data.type === "purchase") {
+      const purchaseAmount = Math.max(0, Number(data.purchaseAmount) || 0);
+      const alreadyApplied = Math.max(0, Number(data.creditApplied) || 0);
+      const creditApplied = Math.min(unspentLegacyCredit, Math.max(0, purchaseAmount - alreadyApplied));
+      if (creditApplied > 0) {
+        data.creditApplied = alreadyApplied + creditApplied;
+        unspentLegacyCredit -= creditApplied;
+      }
+      runningBalance = Math.max(
+        0,
+        runningBalance + purchaseAmount - (Number(data.creditApplied) || 0)
+      );
+    }
+  });
+
+  effectiveInvoices.forEach(invoice => {
+    const creditAmount = legacyCreditByInvoice.get(invoice.id) || 0;
+    if (creditAmount > 0) {
+      invoice.amountPaid = Math.max(0, (Number(invoice.amountPaid) || 0) - creditAmount);
+    }
+  });
+
+  return { invoices: effectiveInvoices, payments: effectivePayments, unspentLegacyCredit };
+}
+function getHistoryTotals(invoices, payments) {
+  const ledger = getHistoryLedger(invoices, payments);
+  const carriedForwardIds = getCarriedForwardInvoiceIds(ledger.invoices);
+  return {
+    totalInvoiced: ledger.invoices.reduce(
+      (sum, invoice) =>
+        carriedForwardIds.has(invoice.id)
+          ? sum
+          : sum +
+            getInvoiceBaseAmount(invoice, ledger.payments, getHistoryVariantMultiplier) +
+            getInvoicePurchaseTotal(invoice.id, ledger.payments),
+      0
+    ),
+    totalPaid: ledger.invoices.reduce((sum, invoice) => sum + (Number(invoice.amountPaid) || 0), 0) +
+      ledger.payments.reduce((sum, payment) =>
+        sum + (payment.type === "received"
+          ? (Number(payment.creditAmount) || 0) - (Number(payment.creditApplied) || 0)
+          : 0),
+      0),
+    totalBalance: ledger.invoices.reduce(
+      (sum, invoice) =>
+        carriedForwardIds.has(invoice.id)
+          ? sum
+          : sum + getInvoiceBalance(invoice, ledger.payments, getHistoryVariantMultiplier),
+      0
+    ),
+  };
+}
 
 // ── STATUS badge colors (for print, inline styles only) ──────────────────────
-const STATUS_BG    = { Paid: "#dcfce7", Unpaid: "#fee2e2", Partial: "#fef3c7", completed: "#dcfce7" };
-const STATUS_COLOR = { Paid: "#16a34a", Unpaid: "#dc2626", Partial: "#d97706", completed: "#16a34a" };
+const STATUS_BG    = { Paid: "#dcfce7", Unpaid: "#fee2e2", Partial: "#fef3c7", completed: "#dcfce7", "Credit Added": "#d1fae5" };
+const STATUS_COLOR = { Paid: "#16a34a", Unpaid: "#dc2626", Partial: "#d97706", completed: "#16a34a", "Credit Added": "#047857" };
+const subscribeToMount = () => () => {};
+const getClientMountSnapshot = () => true;
+const getServerMountSnapshot = () => false;
 
 // ── The printable History Report template ─────────────────────────────────────
 function HistoryTemplate({ customer, invoices, payments, userDoc }) {
+  const ledger = getHistoryLedger(invoices, payments);
+  const historyInvoices = ledger.invoices;
+  const historyPayments = ledger.payments;
+
   // Build merged, sorted timeline
   const timeline = [];
-  invoices.forEach(inv => {
+  historyInvoices.forEach(inv => {
     const date = inv.createdAt?.toDate ? inv.createdAt.toDate() : new Date(inv.createdAt || 0);
     timeline.push({ type: "invoice", date, data: inv });
   });
-  payments.forEach(pay => {
+  historyPayments.forEach(pay => {
     const date = pay.createdAt?.toDate ? pay.createdAt.toDate() : new Date(pay.createdAt || 0);
     timeline.push({ type: "payment", date, data: pay });
   });
 
-  // Sort oldest-first to compute running balance
-  timeline.sort((a, b) => a.date - b.date);
-
-  const isPrevBalItem = (desc) => (desc || "").startsWith("Previous Balance · INV-");
+  // Sort oldest-first to compute running balance, with receipts before same-time purchases.
+  timeline.sort((a, b) => {
+    const dateDifference = a.date - b.date;
+    if (dateDifference) return dateDifference;
+    const order = item => item.type === "invoice"
+      ? 0
+      : item.data.type === "received" ? 1 : item.data.type === "purchase" ? 2 : 3;
+    return order(a) - order(b);
+  });
 
   // Single-pass running balance — each row gets amountBefore + balanceAfter
   let runningBal = 0;
@@ -56,19 +208,18 @@ function HistoryTemplate({ customer, invoices, payments, userDoc }) {
     const d = item.data;
     item.amountBefore = runningBal;
     if (item.type === "invoice") {
-      const invActual = d.actualAmount != null
-        ? Number(d.actualAmount)
-        : (d.items || []).filter(it => !isPrevBalItem(it.description))
-            .reduce((s, it) => s + (Number(it.qty) || 0) * (Number(it.unitPrice) || 0), 0)
-          || Number(d.amount) || 0;
+      const invActual = getInvoiceBaseAmount(d, historyPayments, getHistoryVariantMultiplier);
       const paid = Number(d.originalAmountPaid) || 0;
       runningBal = Math.max(0, runningBal + invActual - paid);
     } else if (d.type === "return") {
       runningBal = Math.max(0, runningBal - (Number(d.returnAmount) || 0));
     } else if (d.type === "received") {
-      runningBal = Math.max(0, runningBal - (Number(d.paid) || Number(d.amount) || 0));
+      const appliedAmount = d.appliedToInvoice != null
+        ? Number(d.appliedToInvoice) || 0
+        : Number(d.paid) || Number(d.amount) || 0;
+      runningBal = Math.max(0, runningBal - appliedAmount);
     } else if (d.type === "purchase") {
-      runningBal = Math.max(0, runningBal + (Number(d.purchaseAmount) || 0));
+      runningBal = Math.max(0, runningBal + (Number(d.purchaseAmount) || 0) - (Number(d.creditApplied) || 0));
     }
     item.balanceAfter = runningBal;
   });
@@ -76,37 +227,39 @@ function HistoryTemplate({ customer, invoices, payments, userDoc }) {
   // Reverse for display (newest first)
   timeline.reverse();
 
-  // Helper: exclude "Previous Balance · INV-" carry-forward items from invoice amount
-  function actualInvAmount(inv) {
-    if (inv.originalAmount != null) return Number(inv.originalAmount);
-    if (inv.actualAmount != null) return Number(inv.actualAmount);
-    const items = inv.items || [];
-    const actual = items
-      .filter(it => !(it.description || "").startsWith("Previous Balance · INV-"))
-      .reduce((s, it) => s + (Number(it.qty) || 0) * (Number(it.unitPrice) || 0), 0);
-    return actual || Number(inv.amount) || 0;
-  }
+  const carriedForwardIds = getCarriedForwardInvoiceIds(historyInvoices);
 
-  // Find invoice IDs whose balance has been carried forward — exclude from totals
-  const carriedForwardIds = new Set();
-  invoices.forEach(inv => {
-    (inv.items || []).forEach(it => {
-      const desc = it.description || "";
-      if (desc.startsWith("Previous Balance · INV-")) {
-        const suffix = desc.replace("Previous Balance · INV-", "").trim().slice(0, 4).toUpperCase();
-        const matched = invoices.find(i => (i.id || "").slice(-4).toUpperCase() === suffix);
-        if (matched) carriedForwardIds.add(matched.id);
-      }
-    });
-  });
-
-  const totalInvoiced   = invoices.reduce((s, i) => carriedForwardIds.has(i.id) ? s : s + actualInvAmount(i), 0);
-  const totalPaid       = invoices.reduce((s, i) => s + (Number(i.amountPaid) || 0), 0);
-  const totalBalance    = invoices.reduce((s, i) => carriedForwardIds.has(i.id) ? s : s + (Number(i.balance) || 0), 0);
-  const paymentCount    = payments.filter(p => p.type !== "purchase" && p.type !== "return").length;
-  const purchaseCount   = payments.filter(p => p.type === "purchase").length;
-  const returnCount     = payments.filter(p => p.type === "return").length;
-  const totalReturned   = payments.filter(p => p.type === "return").reduce((s, p) => s + (Number(p.returnAmount) || 0), 0);
+  const totalInvoiced   = historyInvoices.reduce(
+    (sum, invoice) =>
+      carriedForwardIds.has(invoice.id)
+        ? sum
+        : sum +
+          getInvoiceBaseAmount(invoice, historyPayments, getHistoryVariantMultiplier) +
+          getInvoicePurchaseTotal(invoice.id, historyPayments),
+    0
+  );
+  const totalPaid       = historyInvoices.reduce(
+    (sum, invoice) => sum + (Number(invoice.amountPaid) || 0),
+    0
+  ) + historyPayments.reduce(
+    (sum, payment) =>
+      sum + (payment.type === "received"
+        ? (Number(payment.creditAmount) || 0) - (Number(payment.creditApplied) || 0)
+        : 0),
+    0
+  );
+  const totalBalance    = historyInvoices.reduce(
+    (sum, invoice) =>
+      carriedForwardIds.has(invoice.id)
+        ? sum
+        : sum + getInvoiceBalance(invoice, historyPayments, getHistoryVariantMultiplier),
+    0
+  );
+  const paymentCount    = historyPayments.filter(p => p.type !== "purchase" && p.type !== "return").length;
+  const purchaseCount   = historyPayments.filter(p => p.type === "purchase").length;
+  const returnCount     = historyPayments.filter(p => p.type === "return").length;
+  const totalReturned   = historyPayments.filter(p => p.type === "return").reduce((s, p) => s + (Number(p.returnAmount) || 0), 0);
+  const customerCreditBalance = Math.max(0, Number(customer.creditBalance) || 0) + ledger.unspentLegacyCredit;
 
   const generatedOn = new Date().toLocaleDateString("en-PK", {
     day: "2-digit", month: "long", year: "numeric",
@@ -117,6 +270,7 @@ function HistoryTemplate({ customer, invoices, payments, userDoc }) {
       width: 794, minHeight: 1123, background: "#fff", color: "#111",
       fontFamily: "'Segoe UI', Arial, sans-serif", fontSize: 13,
       padding: "48px 52px", boxSizing: "border-box", position: "relative",
+      display: "flex", flexDirection: "column",
     }}>
 
       {/* ── Top accent bar ── */}
@@ -186,7 +340,7 @@ function HistoryTemplate({ customer, invoices, payments, userDoc }) {
       </div>
 
       {/* ── Summary Stats Row ── */}
-      <div style={{ display: "grid", gridTemplateColumns: "repeat(6, 1fr)", gap: 7, marginBottom: 28 }}>
+      <div style={{ display: "grid", gridTemplateColumns: "repeat(7, 1fr)", gap: 7, marginBottom: 28 }}>
         {[
           { label: "Total Invoiced", value: formatRs(totalInvoiced), icon: "💼", bg: "#fffbeb", border: "#fde68a", color: "#92400e" },
           { label: "Total Paid",     value: formatRs(totalPaid),     icon: "✅", bg: "#f0fdf4", border: "#86efac", color: "#15803d" },
@@ -194,6 +348,8 @@ function HistoryTemplate({ customer, invoices, payments, userDoc }) {
             bg: totalBalance > 0 ? "#fef2f2" : "#f0fdf4",
             border: totalBalance > 0 ? "#fca5a5" : "#86efac",
             color: totalBalance > 0 ? "#dc2626" : "#15803d" },
+          { label: "Customer Credit", value: formatRs(customerCreditBalance), icon: "💳",
+            bg: "#ecfdf5", border: "#a7f3d0", color: "#047857" },
           { label: "Payments Made",  value: paymentCount,            icon: "💰", bg: "#f5f3ff", border: "#c4b5fd", color: "#6d28d9" },
           { label: "Purchases",      value: purchaseCount,           icon: "🛍️", bg: "#fffbeb", border: "#fde68a", color: "#b45309" },
           { label: "Goods Return",   value: returnCount > 0 ? `${returnCount} · ${formatRs(totalReturned)}` : "0",
@@ -222,17 +378,21 @@ function HistoryTemplate({ customer, invoices, payments, userDoc }) {
             No transactions found for this customer.
           </div>
         ) : (
-          <table style={{ width: "100%", borderCollapse: "collapse" }}>
+          <table style={{ width: "100%", borderCollapse: "collapse", tableLayout: "fixed" }}>
+            <colgroup>
+              {["3%", "15%", "10%", "16%", "11%", "10%", "7%", "10%", "10%", "8%"].map((width, index) => (
+                <col key={index} style={{ width }} />
+              ))}
+            </colgroup>
             <thead>
               <tr style={{ background: "#7c3aed", color: "#fff" }}>
                 {["#", "Date & Time", "Type", "Reference", "Amount", "Purchase", "Return", "Paid", "Balance", "Status"].map((h, i) => (
                   <th key={h} style={{
-                    padding: "9px 7px",
+                    padding: "8px 4px",
                     textAlign: i === 0 ? "center" : i >= 4 ? "right" : "left",
-                    fontSize: 9, fontWeight: 700,
+                    fontSize: 8, fontWeight: 700,
                     letterSpacing: "0.04em", textTransform: "uppercase",
                     whiteSpace: "nowrap",
-                    ...(i === 0 ? { width: 20 } : {}),
                   }}>{h}</th>
                 ))}
               </tr>
@@ -244,25 +404,24 @@ function HistoryTemplate({ customer, invoices, payments, userDoc }) {
                 const isReturn   = !isInv && item.data?.type === "return";
                 const isPayment  = !isInv && !isPurchase && !isReturn;
                 const d          = item.data;
-                const ref        = isInv
-                  ? (d.invoiceNumber || ("INV-" + (d.id || "").slice(-4).toUpperCase()))
-                  : (d.invoiceNumber || ("INV-" + (d.invoiceId || "").slice(-4).toUpperCase()) || "—");
+                const linkedInvoice = isInv ? d : historyInvoices.find(invoice => invoice.id === d.invoiceId);
+                const ref = linkedInvoice?.invoiceNumber ||
+                  d.invoiceNumber ||
+                  ("INV-" + ((isInv ? d.id : d.invoiceId) || "").slice(-4).toUpperCase());
 
                 // ── Use pre-computed running balance ──
                 // amount = balance BEFORE this transaction (for invoice row: show invoice actual amount)
                 // balVal = balance AFTER this transaction
-                const isPrevBal = (desc) => (desc || "").startsWith("Previous Balance · INV-");
                 const amount = isInv
-                  ? (d.actualAmount != null
-                      ? Number(d.actualAmount)
-                      : (d.items || []).filter(it => !isPrevBal(it.description))
-                          .reduce((s, it) => s + (Number(it.qty)||0)*(Number(it.unitPrice)||0), 0)
-                        || Number(d.amount) || 0)
+                  ? getInvoiceBaseAmount(d, historyPayments, getHistoryVariantMultiplier)
                   : item.amountBefore;
                 const balVal = item.balanceAfter;
 
                 // ── Purchase column ──
                 const purchaseVal = isPurchase ? Number(d.purchaseAmount || 0) : null;
+                const netPurchaseValue = isPurchase
+                  ? Math.max(0, purchaseVal - (Number(d.creditApplied) || 0))
+                  : null;
 
                 // ── Return column ──
                 const returnVal = isReturn ? Number(d.returnAmount || 0) : null;
@@ -270,14 +429,16 @@ function HistoryTemplate({ customer, invoices, payments, userDoc }) {
                 // ── Paid column ──
                 const paidVal = isInv
                   ? (d.originalAmountPaid != null ? Number(d.originalAmountPaid) : 0)
-                  : (isPurchase || isReturn)
-                    ? null
-                    : (d.paid != null ? Number(d.paid) : null);
+                  : isPurchase
+                    ? (Number(d.creditApplied) > 0 ? Number(d.creditApplied) : null)
+                    : isReturn
+                      ? null
+                      : (Number(d.paid) > 0 ? Number(d.paid) : Number(d.creditApplied) > 0 ? Number(d.creditApplied) : null);
 
                 // ── Status column ──
                 const rowStatus = isInv
                   ? (d.originalStatus || (balVal === 0 && amount > 0 ? "Paid" : paidVal > 0 ? "Partial" : "Unpaid"))
-                  : (d.status && d.status !== "completed" ? d.status : null);
+                  : (Number(d.creditAmount) > 0 ? "Credit Added" : d.status && d.status !== "completed" ? d.status : null);
                 const sBg    = rowStatus ? (STATUS_BG[rowStatus]    || "#f3f4f6") : null;
                 const sColor = rowStatus ? (STATUS_COLOR[rowStatus] || "#374151") : null;
 
@@ -288,64 +449,88 @@ function HistoryTemplate({ customer, invoices, payments, userDoc }) {
                 const typeLabel = isInv ? "🧾 Invoice" : isPurchase ? "🛍️ Purchase" : isReturn ? "↩️ Return" : "💰 Payment";
 
                 return (
-                  <tr key={idx} style={{ background: idx % 2 === 0 ? "#f9fafb" : "#fff" }}>
-                    <td style={{ padding: "8px 8px", textAlign: "center", color: "#9ca3af", fontSize: 11 }}>
+                  <tr key={idx} style={{ background: idx % 2 === 0 ? "#f9fafb" : "#fff", verticalAlign: "middle" }}>
+                    <td style={{ padding: "7px 3px", textAlign: "center", color: "#9ca3af", fontSize: 9 }}>
                       {idx + 1}
                     </td>
-                    <td style={{ padding: "8px 8px", fontSize: 10, color: "#374151", whiteSpace: "nowrap" }}>
+                    <td style={{ padding: "7px 4px", fontSize: 8, color: "#374151", whiteSpace: "nowrap" }}>
                       {fmtDateTime(item.date)}
                     </td>
-                    <td style={{ padding: "8px 8px", whiteSpace: "nowrap" }}>
+                    <td style={{ padding: "7px 3px", whiteSpace: "nowrap" }}>
                       <div style={{ display: "inline-flex", alignItems: "center", gap: 4,
-                        padding: "2px 7px", borderRadius: 12, fontSize: 9, fontWeight: 700,
+                        padding: "2px 4px", borderRadius: 12, fontSize: 8, fontWeight: 700,
                         background: typeBg, color: typeColor, border: `1px solid ${typeBdr}` }}>
                         {typeLabel}
                       </div>
                     </td>
-                    <td style={{ padding: "8px 8px", fontSize: 10, fontWeight: 600, color: "#111" }}>
-                      {ref}
+                    <td style={{ padding: "7px 4px", fontSize: 9, fontWeight: 600, color: "#111", lineHeight: 1.3, overflow: "hidden" }}>
+                      <div style={{ whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>
+                        {ref}
+                      </div>
                       {isPayment && d.method && (
-                        <div style={{ fontSize: 9, color: "#9ca3af", fontWeight: 400, marginTop: 1 }}>
+                        <div style={{ fontSize: 8, color: "#9ca3af", fontWeight: 400, marginTop: 1, whiteSpace: "nowrap" }}>
                           via {d.method}
                         </div>
                       )}
+                      {isPayment && Number(d.creditAmount) > 0 && (
+                        <div style={{ fontSize: 8, color: "#047857", fontWeight: 700, marginTop: 2, whiteSpace: "nowrap" }}>
+                          Credit added · {formatRs(d.creditAmount)}
+                        </div>
+                      )}
+                      {isPayment && Number(d.creditApplied) > 0 && (
+                        <div style={{ fontSize: 8, color: "#047857", fontWeight: 700, marginTop: 2, whiteSpace: "nowrap" }}>
+                          Credit applied · {formatRs(d.creditApplied)}
+                        </div>
+                      )}
                       {isPurchase && d.items?.length > 0 && (
-                        <div style={{ fontSize: 9, color: "#9ca3af", fontWeight: 400, marginTop: 1 }}>
+                        <div style={{ fontSize: 8, color: "#6b7280", fontWeight: 400, marginTop: 2, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>
                           {d.items.map(it => `${it.description} ×${it.qty}`).join(", ")}
                         </div>
                       )}
+                      {isPurchase && Number(d.creditApplied) > 0 && (
+                        <>
+                          <div style={{ fontSize: 8, color: "#047857", fontWeight: 700, marginTop: 2, whiteSpace: "nowrap" }}>
+                            Credit applied · {formatRs(d.creditApplied)}
+                          </div>
+                          <div style={{ fontSize: 8, color: "#374151", fontWeight: 600, marginTop: 1, whiteSpace: "nowrap" }}>
+                            Net after credit · {formatRs(netPurchaseValue)}
+                          </div>
+                        </>
+                      )}
                     </td>
                     {/* AMOUNT — prev balance before transaction */}
-                    <td style={{ padding: "8px 7px", textAlign: "right", fontSize: 12, fontWeight: 600, color: "#111", whiteSpace: "nowrap" }}>
+                    <td style={{ padding: "7px 4px", textAlign: "right", fontSize: 10, fontWeight: 600, color: "#111", whiteSpace: "nowrap" }}>
                       {amount != null ? formatRs(amount) : <span style={{ color: "#9ca3af" }}>—</span>}
                     </td>
                     {/* PURCHASE — only for purchase rows */}
-                    <td style={{ padding: "8px 7px", textAlign: "right", fontSize: 12, fontWeight: 700,
+                    <td style={{ padding: "7px 4px", textAlign: "right", fontSize: 10, fontWeight: 700,
                       color: purchaseVal != null && purchaseVal > 0 ? "#b45309" : "#9ca3af", whiteSpace: "nowrap" }}>
                       {purchaseVal != null && purchaseVal > 0 ? formatRs(purchaseVal) : "—"}
                     </td>
                     {/* RETURN — only for return rows */}
-                    <td style={{ padding: "8px 7px", textAlign: "right", fontSize: 12, fontWeight: 700,
+                    <td style={{ padding: "7px 4px", textAlign: "right", fontSize: 10, fontWeight: 700,
                       color: returnVal != null && returnVal > 0 ? "#dc2626" : "#9ca3af", whiteSpace: "nowrap" }}>
                       {returnVal != null && returnVal > 0 ? `- ${formatRs(returnVal)}` : "—"}
                     </td>
                     {/* PAID — invoice/payment */}
-                    <td style={{ padding: "8px 7px", textAlign: "right", fontSize: 12, fontWeight: 600,
+                    <td style={{ padding: "7px 4px", textAlign: "right", fontSize: 10, fontWeight: 600,
                       color: paidVal != null && paidVal > 0 ? "#16a34a" : "#9ca3af", whiteSpace: "nowrap" }}>
                       {paidVal != null ? (paidVal > 0 ? formatRs(paidVal) : "—") : "—"}
                     </td>
                     {/* BALANCE */}
-                    <td style={{ padding: "8px 7px", textAlign: "right", fontSize: 12, fontWeight: 700,
+                    <td style={{ padding: "7px 4px", textAlign: "right", fontSize: 9, fontWeight: 700,
                       color: balVal != null ? (balVal > 0 ? "#dc2626" : "#16a34a") : "#9ca3af", whiteSpace: "nowrap" }}>
-                      {balVal != null
+                      {isPayment && Number(d.creditAmount) > 0
+                        ? <span style={{ color: "#047857" }}>Credit {formatRs(d.creditAmount)}</span>
+                        : balVal != null
                         ? (balVal > 0 ? formatRs(balVal) : <span style={{ color: "#16a34a" }}>Cleared ✓</span>)
                         : "—"}
                     </td>
                     {/* STATUS */}
-                    <td style={{ padding: "8px 7px", textAlign: "right", whiteSpace: "nowrap" }}>
+                    <td style={{ padding: "7px 3px", textAlign: "right", whiteSpace: "nowrap" }}>
                       {rowStatus ? (
-                        <span style={{ display: "inline-block", padding: "2px 8px", borderRadius: 12,
-                          fontSize: 10, fontWeight: 700, background: sBg, color: sColor,
+                        <span style={{ display: "inline-block", padding: "2px 5px", borderRadius: 12,
+                          fontSize: 8, fontWeight: 700, background: sBg, color: sColor,
                           border: `1px solid ${sColor}40` }}>
                           {rowStatus}
                         </span>
@@ -364,7 +549,7 @@ function HistoryTemplate({ customer, invoices, payments, userDoc }) {
 
 
       {/* ── Footer ── */}
-      <div style={{ position: "absolute", bottom: 36, left: 52, right: 52 }}>
+      <div style={{ marginTop: "auto", paddingTop: 24, flexShrink: 0 }}>
         <div style={{ height: 1, background: "linear-gradient(to right, #1d4ed8, #8b5cf6, #f59e0b)", marginBottom: 14 }} />
         <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", fontSize: 11 }}>
           <div>
@@ -395,8 +580,25 @@ export default function CustomerHistoryPDFModal({ customer, invoices, payments, 
   const [loading, setLoading] = useState(false);
   const [copied,  setCopied]  = useState(false);
   const [scale,   setScale]   = useState(1);
+  const mounted = useSyncExternalStore(
+    subscribeToMount,
+    getClientMountSnapshot,
+    getServerMountSnapshot
+  );
 
   useEffect(() => {
+    const previousBodyOverflow = document.body.style.overflow;
+    const previousRootOverflow = document.documentElement.style.overflow;
+    document.body.style.overflow = "hidden";
+    document.documentElement.style.overflow = "hidden";
+    return () => {
+      document.body.style.overflow = previousBodyOverflow;
+      document.documentElement.style.overflow = previousRootOverflow;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!mounted) return;
     function updateScale() {
       if (!containerRef.current) return;
       setScale(Math.min(1, containerRef.current.clientWidth / 794));
@@ -405,7 +607,7 @@ export default function CustomerHistoryPDFModal({ customer, invoices, payments, 
     const ro = new ResizeObserver(updateScale);
     if (containerRef.current) ro.observe(containerRef.current);
     return () => ro.disconnect();
-  }, []);
+  }, [mounted]);
 
   async function downloadPDF() {
     if (!printRef.current || loading) return;
@@ -458,9 +660,7 @@ export default function CustomerHistoryPDFModal({ customer, invoices, payments, 
   }
 
   function shareWhatsApp() {
-    const totalInvoiced = invoices.reduce((s, i) => s + (Number(i.amount) || 0), 0);
-    const totalPaid     = invoices.reduce((s, i) => s + (Number(i.amountPaid) || 0), 0);
-    const totalBalance  = invoices.reduce((s, i) => s + (Number(i.balance) || 0), 0);
+    const { totalInvoiced, totalPaid, totalBalance } = getHistoryTotals(invoices, payments);
     const text = encodeURIComponent(
       `Hi ${customer.name},\n\nHere is your account summary:\n\n` +
       `📦 Total Invoiced: *${formatRs(totalInvoiced)}*\n` +
@@ -473,7 +673,7 @@ export default function CustomerHistoryPDFModal({ customer, invoices, payments, 
   }
 
   async function copyText() {
-    const totalBalance = invoices.reduce((s, i) => s + (Number(i.balance) || 0), 0);
+    const { totalBalance } = getHistoryTotals(invoices, payments);
     const text = `Customer: ${customer.name} | Balance Due: ${formatRs(totalBalance)} | Invoices: ${invoices.length} | Payments: ${payments.length}`;
     try {
       await navigator.clipboard.writeText(text);
@@ -482,7 +682,9 @@ export default function CustomerHistoryPDFModal({ customer, invoices, payments, 
     } catch { /* ignore */ }
   }
 
-  return (
+  if (!mounted) return null;
+
+  return createPortal(
     <div className="fixed inset-0 z-[70] flex items-start justify-center p-2 sm:p-4 overflow-y-auto"
       style={{ background: "rgba(0,0,0,0.88)", backdropFilter: "blur(6px)" }}>
       <div className="w-full max-w-[860px] my-2 sm:my-4">
@@ -528,7 +730,7 @@ export default function CustomerHistoryPDFModal({ customer, invoices, payments, 
         </div>
 
         {/* Preview — scales down on mobile */}
-        <div ref={containerRef} style={{ width: "100%", overflow: "hidden", borderRadius: 12, border: "1px solid rgba(139,92,246,0.3)", boxShadow: "0 20px 40px rgba(0,0,0,0.4)" }}>
+        <div ref={containerRef} style={{ width: "100%", maxWidth: 796, boxSizing: "border-box", margin: "0 auto", overflow: "hidden", borderRadius: 12, border: "1px solid rgba(139,92,246,0.3)", boxShadow: "0 20px 40px rgba(0,0,0,0.4)" }}>
           <div style={{
             width: 794,
             transformOrigin: "top left",
@@ -552,6 +754,7 @@ export default function CustomerHistoryPDFModal({ customer, invoices, payments, 
           Scroll to see full report · Click &quot;Download PDF&quot; to save
         </p>
       </div>
-    </div>
+    </div>,
+    document.body
   );
 }
