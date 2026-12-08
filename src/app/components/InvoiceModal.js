@@ -22,7 +22,18 @@ export const EMPTY_FORM = {
 };
 
 export function calcTotals(form) {
-  const isPrevBal = it => (it.description || "").startsWith("Previous Balance · INV-");
+  // Helper to identify previous balance carry-forward items
+  // Check both "Previous Balance · " and "Previous Balance" patterns
+  const isPrevBal = it => {
+    const desc = (it.description || "").trim();
+    // Check for exact match with middle dot, colon, or just "Previous Balance"
+    return desc.startsWith("Previous Balance · INV-") || 
+           desc.startsWith("Previous Balance · CUS-INV-") ||
+           desc.startsWith("Previous Balance: INV-") ||
+           desc.startsWith("Previous Balance: CUS-INV-") ||
+           desc.startsWith("Previous Balance -");
+  };
+  
   const subtotal = form.items.reduce(
     (s, it) => {
       const varMult = it.variantLabel ? getVariantMultiplier(it.variantLabel, !!it.productId) : 1;
@@ -45,6 +56,7 @@ export function calcTotals(form) {
       const varMult = it.variantLabel ? getVariantMultiplier(it.variantLabel, !!it.productId) : 1;
       return s + (Number(it.qty) || 0) * varMult * (Number(it.unitPrice) || 0);
     }, 0);
+  
   const actualDiscount = form.discountType === "percent"
     ? actualSubtotal * (Number(form.discountValue) || 0) / 100
     : Math.min(Number(form.discountValue) || 0, actualSubtotal);
@@ -254,7 +266,7 @@ function getVariantMultiplier(variantLabel, hasProductId) {
 }
 
 // ── Item row with autocomplete + variant support ─────────────────────────────
-function ItemRow({ item, idx, products, locations = [], onChange, onRemove, canRemove, onOpenPicker, onStockError }) {
+function ItemRow({ item, idx, products, locations = [], allItems = [], onChange, onRemove, canRemove, onOpenPicker, onStockError }) {
   // Custom variant state for non-inventory items
   const [showVariantSetup, setShowVariantSetup] = useState(false);
   const [customVarType,    setCustomVarType]    = useState("none");
@@ -266,6 +278,10 @@ function ItemRow({ item, idx, products, locations = [], onChange, onRemove, canR
   const [showSug, setShowSug] = useState(false);
   const [isFocused, setIsFocused] = useState(false);
   const rowRef = useRef(null);
+  
+  // Out-of-stock confirmation modal state
+  const [showOutOfStockModal, setShowOutOfStockModal] = useState(false);
+  const [pendingVariant, setPendingVariant] = useState(null);
 
   // Find selected product
   const selectedProduct = item.productId ? products.find(p => p.id === item.productId) : null;
@@ -277,10 +293,32 @@ function ItemRow({ item, idx, products, locations = [], onChange, onRemove, canR
     ? [...new Set(selectedProduct.variants.map(v => v._sizeLabel).filter(Boolean))]
         .sort((a, b) => Number(a) - Number(b))
     : [];
-  // Colors available for currently selected size
+  
+  // ★ Calculate used quantities for each variant (client-side stock tracking)
+  // This shows real-time available stock as user adds items to the invoice
+  const usedVariantQty = {};
+  if (selectedProduct && hasVariants) {
+    allItems.forEach((formItem, formIdx) => {
+      // Skip current row to avoid counting itself
+      if (formIdx === idx) return;
+      // Only count items from same product
+      if (formItem.productId === selectedProduct.id && formItem.variantId) {
+        const qty = Number(formItem.qty) || 0;
+        usedVariantQty[formItem.variantId] = (usedVariantQty[formItem.variantId] || 0) + qty;
+      }
+    });
+  }
+  
+  // Colors available for currently selected size (with client-side stock deduction)
   const srColorsForSize = isSizeColor && srSelectedSize
     ? selectedProduct.variants
-        .map((v, i) => ({ ...v, _idx: i }))
+        .map((v, i) => {
+          const varId = v.id || `var_${i}`;
+          const originalStock = parseInt(v.stock) || 0;
+          const usedQty = usedVariantQty[varId] || 0;
+          const availableStock = Math.max(0, originalStock - usedQty);
+          return { ...v, _idx: i, stock: availableStock, _originalStock: originalStock };
+        })
         .filter(v => v._sizeLabel === srSelectedSize)
     : [];
 
@@ -410,6 +448,7 @@ function ItemRow({ item, idx, products, locations = [], onChange, onRemove, canR
   const isRowLocked = !!item.locked;
 
   return (
+    <>
     <div ref={rowRef} className="relative flex flex-col gap-2">
       {/* Main Row — on mobile: description full-width, then qty/price/total in a row below */}
       <div className="hidden sm:grid gap-2 items-center"
@@ -711,9 +750,36 @@ function ItemRow({ item, idx, products, locations = [], onChange, onRemove, canR
                       const varId = variant.id || `var_${variant._idx}`;
                       const isChosen = item.variantId === varId;
                       const colorStock = parseInt(variant.stock) || 0;
+                      
+                      // Check if this variant is already used in other rows
+                      // This helps show accurate available stock
+                      const isOutOfStock = colorStock === 0;
+                      
+                      console.log('🎨 Color Button Render:', {
+                        color: variant._colorLabel,
+                        stock: colorStock,
+                        isOutOfStock: isOutOfStock,
+                        isChosen: isChosen
+                      });
+                      
                       return (
                         <button key={varId} type="button"
                           onClick={() => {
+                            console.log('🖱️ Color Button Clicked:', {
+                              color: variant._colorLabel,
+                              stock: colorStock,
+                              isOutOfStock: isOutOfStock,
+                              isChosen: isChosen
+                            });
+                            
+                            // If out of stock, show custom confirmation modal
+                            if (isOutOfStock && !isChosen) {
+                              console.log('⚠️ Showing out-of-stock confirmation modal');
+                              setPendingVariant(variant);
+                              setShowOutOfStockModal(true);
+                              return;
+                            }
+                            
                             onChange(idx, "variantId",    varId);
                             onChange(idx, "variantLabel", variant.label || "");
                             onChange(idx, "unitPrice",    String(variant.sellingPrice || variant.price || ""));
@@ -725,10 +791,13 @@ function ItemRow({ item, idx, products, locations = [], onChange, onRemove, canR
                             background: isChosen ? "linear-gradient(135deg,#a855f7,#7c3aed)" : "rgba(168,85,247,0.08)",
                             border: `1px solid ${isChosen ? "#a855f7" : "rgba(168,85,247,0.25)"}`,
                             color: isChosen ? "#fff" : "#c084fc",
-                            opacity: colorStock === 0 ? 0.4 : 1,
+                            opacity: 1, // Always full opacity - allow selection even if stock is 0
+                            cursor: "pointer",
                           }}>
                           🎨 {variant._colorLabel}
-                          <span className="text-[9px] opacity-70">({colorStock})</span>
+                          <span className="text-[9px] opacity-70">
+                            ({colorStock === 0 ? "Out" : colorStock})
+                          </span>
                         </button>
                       );
                     })}
@@ -946,6 +1015,86 @@ function ItemRow({ item, idx, products, locations = [], onChange, onRemove, canR
         </div>
       )}
     </div>
+    
+    {/* Out of Stock Confirmation Modal */}
+    {showOutOfStockModal && pendingVariant && (
+      <div className="fixed inset-0 z-[80] flex items-center justify-center p-4"
+        style={{ background: "rgba(0,0,0,0.92)", backdropFilter: "blur(8px)" }}>
+        <div className="w-full max-w-md rounded-2xl overflow-hidden"
+          style={{ background: "linear-gradient(135deg, #1e1b4b 0%, #0f172a 100%)", border: "1px solid rgba(251,191,36,0.3)" }}>
+          
+          {/* Header */}
+          <div className="px-6 py-4 border-b" style={{ borderColor: "rgba(251,191,36,0.2)" }}>
+            <div className="flex items-center gap-3">
+              <div className="w-12 h-12 rounded-full flex items-center justify-center"
+                style={{ background: "rgba(251,191,36,0.15)", border: "2px solid rgba(251,191,36,0.4)" }}>
+                <span className="text-2xl">⚠️</span>
+              </div>
+              <div>
+                <h3 className="text-white font-bold text-lg">Out of Stock</h3>
+                <p className="text-amber-400 text-xs font-semibold mt-0.5">
+                  {pendingVariant._colorLabel} • {selectedProduct?.name}
+                </p>
+              </div>
+            </div>
+          </div>
+          
+          {/* Body */}
+          <div className="px-6 py-5 space-y-4">
+            <div className="flex items-start gap-3 p-3 rounded-xl" style={{ background: "rgba(251,191,36,0.08)", border: "1px solid rgba(251,191,36,0.2)" }}>
+              <span className="text-lg flex-shrink-0">📦</span>
+              <div className="flex-1">
+                <p className="text-white text-sm font-semibold mb-1">Available Stock</p>
+                <p className="text-gray-400 text-xs">
+                  <span className="text-red-400 font-bold">0 pcs</span> (already added in rows above)
+                </p>
+              </div>
+            </div>
+            
+            <div className="flex items-start gap-3 p-3 rounded-xl" style={{ background: "rgba(99,102,241,0.08)", border: "1px solid rgba(99,102,241,0.2)" }}>
+              <span className="text-lg flex-shrink-0">💡</span>
+              <div className="flex-1">
+                <p className="text-white text-sm font-semibold mb-1">Do you still want to add?</p>
+                <p className="text-gray-400 text-xs">
+                  Stock will be automatically adjusted if you remove other rows.
+                </p>
+              </div>
+            </div>
+          </div>
+          
+          {/* Footer */}
+          <div className="px-6 py-4 flex gap-3 border-t" style={{ borderColor: "rgba(255,255,255,0.05)" }}>
+            <button type="button"
+              onClick={() => {
+                setShowOutOfStockModal(false);
+                setPendingVariant(null);
+              }}
+              className="flex-1 px-4 py-2.5 rounded-xl font-semibold text-sm transition-all"
+              style={{ background: "rgba(255,255,255,0.08)", color: "#9ca3af", border: "1px solid rgba(255,255,255,0.1)" }}>
+              Cancel
+            </button>
+            <button type="button"
+              onClick={() => {
+                console.log('✅ User confirmed out-of-stock addition');
+                const varId = pendingVariant.id || `var_${pendingVariant._idx}`;
+                const colorStock = 0; // Already out of stock
+                onChange(idx, "variantId",    varId);
+                onChange(idx, "variantLabel", pendingVariant.label || "");
+                onChange(idx, "unitPrice",    String(pendingVariant.sellingPrice || pendingVariant.price || ""));
+                onChange(idx, "stock",        String(colorStock));
+                onChange(idx, "variantUnit",  "");
+                setShowOutOfStockModal(false);
+                setPendingVariant(null);
+              }}
+              className="flex-1 px-4 py-2.5 rounded-xl font-bold text-sm transition-all"
+              style={{ background: "linear-gradient(135deg, #fbbf24, #f59e0b)", color: "#000", boxShadow: "0 4px 12px rgba(251,191,36,0.3)" }}>
+              Yes, Add Anyway
+            </button>
+          </div>
+        </div>
+      </div>
+    )}
+    </>
   );
 }
 
@@ -1188,11 +1337,11 @@ export default function InvoiceModal({ onClose, onSave, saving, initial, default
 
   const { subtotal, discount, afterDiscount, paid, balance, actualBalance, actualAfterDiscount } = calcTotals(form);
 
-  // In edit mode: use actualAfterDiscount (excludes Previous Balance carry-forward items)
-  // so this invoice's own balance/status is calculated correctly independent of prev balance rows
-  // Then subtract any past returns for accuracy
+  // Always use actualAfterDiscount (excludes Previous Balance carry-forward items)
+  // This ensures Balance Due only shows the NEW items' balance, not previous balance
+  // Previous balance is already tracked separately in the customer's total balance
   const totalPastReturns = (initial?._pastReturns || []).reduce((s, r) => s + (Number(r.returnAmount) || 0), 0);
-  const baseAmount = initial ? actualAfterDiscount : afterDiscount; // exclude prev-bal items in edit mode
+  const baseAmount = actualAfterDiscount; // ★ Always exclude prev-bal items for Balance Due display
   const displayAfterDiscount = Math.max(0, baseAmount - totalPastReturns);
   const displayBalance = Math.max(displayAfterDiscount - paid, 0);
   const autoStatus = displayBalance === 0 && displayAfterDiscount > 0 ? "Paid" : paid > 0 ? "Partial" : "Unpaid";
@@ -1420,6 +1569,7 @@ export default function InvoiceModal({ onClose, onSave, saving, initial, default
                   {form.items.map((item, idx) => (
                     <ItemRow key={idx} item={item} idx={idx} products={filteredProducts}
                       locations={locations}
+                      allItems={form.items}
                       onChange={setItem} onRemove={removeItem}
                       canRemove={form.items.length > 1}
                       onOpenPicker={(i) => setPickerIdx(i)}

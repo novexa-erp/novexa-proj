@@ -1,0 +1,38 @@
+🔄 Next.js Dev Server Ko RESTART Karo!
+
+Kyunki:
+- InvoiceModal.js mein balance calculation fix kiya hai
+- Browser cache aur Next.js hot reload kabhi kabhi properly update nahi karta
+
+STEPS:
+========
+
+1️⃣ Terminal mein jahan "npm run dev" chal raha hai:
+   - Ctrl + C press karo (server stop ho jayega)
+
+2️⃣ Same terminal mein dobara type karo:
+   - npm run dev
+
+3️⃣ Browser mein Hard Refresh karo:
+   - Ctrl + Shift + R (Windows)
+   - Ya Ctrl + F5
+
+4️⃣ Test karo:
+   - Customer detail page kholo
+   - "Generate Invoice" click karo
+   - Previous balance item automatically add hogi
+   - Balance Due box mein SIRF new items ka balance dikhna chahiye (0 if no new items added)
+
+EXPECTED RESULT:
+================
+- Previous Balance item: Rs. 5,534 (shown in items list) ✓
+- New empty product row: Rs. 0
+- Balance Due: Rs. 0 ✓ (previous balance exclude!)
+
+Jab naya product add karoge (e.g. Rs. 1,000):
+- Balance Due: Rs. 1,000 ✓ (sirf naye product ka balance)
+
+WHY THIS MATTERS:
+=================
+Previous balance customer ke total balance mein already count hai.
+Agar Balance Due mein bhi add karoge, to DOUBLE COUNTING ho jayegi!

@@ -81,7 +81,15 @@ function InvoiceTemplate({ inv, userDoc, payments = [], customerTotalBalance = n
     (Number(it.unitPrice) || 0);
   const previousBalanceSubtotal = prevBalItems.reduce((sum, item) => sum + getItemTotal(item), 0);
   const purchaseTotal = getInvoicePurchaseTotal(inv.id, payments);
+  
+  // Full subtotal (includes previous balance for backend calculation)
   const subtotal = previousBalanceSubtotal + originalItems.reduce(
+    (sum, item) => sum + getItemTotal(item),
+    0
+  ) + purchaseTotal;
+  
+  // Display subtotal (excludes previous balance - only show new items + purchases)
+  const displaySubtotal = originalItems.reduce(
     (sum, item) => sum + getItemTotal(item),
     0
   ) + purchaseTotal;
@@ -96,6 +104,10 @@ function InvoiceTemplate({ inv, userDoc, payments = [], customerTotalBalance = n
   const actualDiscount = inv.discountType === "percent"
     ? actualSubtotal * (Number(inv.discountValue) || 0) / 100
     : Math.min(Number(inv.discountValue) || 0, actualSubtotal);
+  
+  // Display total (displaySubtotal minus discount)
+  const displayTotal = displaySubtotal - actualDiscount;
+  
   const actualAmount = getInvoiceBaseAmount(
     inv,
     payments,
@@ -114,6 +126,12 @@ function InvoiceTemplate({ inv, userDoc, payments = [], customerTotalBalance = n
     .filter(p => p.type === "received")
     .reduce((s, p) => s + (Number(p.paid) || Number(p.amount) || 0), 0);
   const effectiveAmountPaid = Math.max(amountPaid, totalPaidFromPayments);
+  
+  // Display balance (based on displayTotal, not actualAmount)
+  // This excludes previous balance from the calculation
+  const displayBalance = Math.max(displayTotal - effectiveAmountPaid - goodsReturn, 0);
+  
+  // Backend balance (includes previous balance for database sync)
   const actualBalance = Math.max(actualAmount - effectiveAmountPaid - goodsReturn, 0);
 
   // If invoice was created with an initial payment (inv.amountPaid > sum of payment records),
@@ -337,7 +355,7 @@ function InvoiceTemplate({ inv, userDoc, payments = [], customerTotalBalance = n
       <div style={{ display: "flex", justifyContent: "flex-end", marginBottom: 28 }}>
         <div style={{ minWidth: 260 }}>
           {[
-            { label: "Subtotal",    val: formatRs(subtotal),                    bold: false, color: "#374151" },
+            { label: "Subtotal",    val: formatRs(displaySubtotal),              bold: false, color: "#374151" },
             { label: `Discount${inv.discountType === "percent" ? ` (${inv.discountValue || 0}%)` : ""}`,
               val: `- ${formatRs(actualDiscount || 0)}`,                        bold: false, color: "#d97706" },
           ].map(r => (
@@ -350,7 +368,7 @@ function InvoiceTemplate({ inv, userDoc, payments = [], customerTotalBalance = n
           <div style={{ display: "flex", justifyContent: "space-between", gap: 24,
             padding: "10px 0", borderBottom: "2px solid #1d4ed8", marginTop: 2 }}>
             <span style={{ fontWeight: 700, fontSize: 14, color: "#111" }}>Total</span>
-            <span style={{ fontWeight: 800, fontSize: 16, color: "#1d4ed8" }}>{formatRs(actualAmount)}</span>
+            <span style={{ fontWeight: 800, fontSize: 16, color: "#1d4ed8" }}>{formatRs(displayTotal)}</span>
           </div>
           <div style={{ display: "flex", justifyContent: "space-between", gap: 24, padding: "6px 0" }}>
             <span style={{ color: "#16a34a", fontWeight: 600, fontSize: 12 }}>Amount Paid</span>
@@ -364,12 +382,12 @@ function InvoiceTemplate({ inv, userDoc, payments = [], customerTotalBalance = n
           )}
           <div style={{ display: "flex", justifyContent: "space-between", gap: 24,
             padding: "8px 12px", borderRadius: 8, marginTop: 4,
-            background: actualBalance > 0 ? "#fee2e2" : "#dcfce7" }}>
-            <span style={{ fontWeight: 700, fontSize: 13, color: actualBalance > 0 ? "#dc2626" : "#16a34a" }}>
+            background: displayBalance > 0 ? "#fee2e2" : "#dcfce7" }}>
+            <span style={{ fontWeight: 700, fontSize: 13, color: displayBalance > 0 ? "#dc2626" : "#16a34a" }}>
               Balance Due
             </span>
-            <span style={{ fontWeight: 800, fontSize: 15, color: actualBalance > 0 ? "#dc2626" : "#16a34a" }}>
-              {formatRs(actualBalance)}
+            <span style={{ fontWeight: 800, fontSize: 15, color: displayBalance > 0 ? "#dc2626" : "#16a34a" }}>
+              {formatRs(displayBalance)}
             </span>
           </div>
         </div>
