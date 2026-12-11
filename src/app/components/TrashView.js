@@ -330,7 +330,8 @@ export default function TrashView({ uid }) {
       const realItems = (item.items || []).filter(it => !isPrevBal(it) && it.description && it.qty);
       const itemStr   = realItems.slice(0, 2).map(it => `${it.qty}× ${it.description}`).join(", ");
       const more      = realItems.length > 2 ? ` +${realItems.length - 2}` : "";
-      return `INV-${item.id.slice(-4).toUpperCase()} · ${formatRs(item.amount)} · ${item.status || ""}${itemStr ? " · " + itemStr + more : ""}`;
+      const invoiceNum = item.invoiceNumber || `INV-${item.id.slice(-4).toUpperCase()}`;
+      return `${invoiceNum} · ${formatRs(item.amount)} · ${item.status || ""}${itemStr ? " · " + itemStr + more : ""}`;
     }
     if (item._col === "customers") return `${item.phone || ""} · ${item.email || ""}`.replace(/^·\s|·\s$/, "").trim() || "—";
     if (item._col === "products")  return `Stock: ${item.stock ?? "—"} · Price: ${formatRs(item.price)}`;
@@ -538,7 +539,7 @@ export default function TrashView({ uid }) {
               </h3>
               {!working && item._col === "invoices" && (
                 <p className="text-gray-500 text-xs mt-1">
-                  INV-{item.id.slice(-4).toUpperCase()} · {item.customerName || item.customer || "Unknown"}
+                  {item.invoiceNumber || `INV-${item.id.slice(-4).toUpperCase()}`} · {item.customerName || item.customer || "Unknown"}
                 </p>
               )}
             </div>

@@ -1375,8 +1375,8 @@ export default function InvoiceModal({ onClose, onSave, saving, initial, default
     
     <div ref={overlayRef}
       className="fixed inset-0 z-50 flex items-start justify-center p-2 sm:p-4 overflow-y-auto"
-      style={{ background: "rgba(0,0,0,0.75)", backdropFilter: "blur(6px)" }}
-      onClick={(e) => { if (e.target === overlayRef.current) onClose(); }}>
+      style={{ background: "rgba(0,0,0,0.75)", backdropFilter: "blur(6px)" }}>
+      {/* Removed onClick handler - modal only closes via cross button */}
 
       <div className="relative w-full max-w-2xl my-2 sm:my-6 rounded-2xl flex flex-col"
         style={{ background: "#0d1117", border: "1px solid rgba(255,255,255,0.1)", overflow: "visible" }}>

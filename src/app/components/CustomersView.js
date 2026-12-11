@@ -731,25 +731,6 @@ function CustomerDetail({ customer, uid, products, userDoc, onBack, onEdit, onDe
 
     setSavingReturn(true);
     try {
-      // Restore stock
-      if (productId) {
-        const product = products.find(p => p.id === productId);
-        if (product) {
-          const productRef = doc(db, "users", uid, "products", productId);
-          const qtyToRestore = Number(qty) || 0;
-          if (variantId && product.variants?.length > 0) {
-            const updatedVariants = product.variants.map((v, vIdx) => {
-              const varId = v.id || `var_${vIdx}`;
-              if (varId === variantId) return { ...v, stock: (Number(v.stock) || 0) + qtyToRestore };
-              return v;
-            });
-            await updateDoc(productRef, { variants: updatedVariants, updatedAt: serverTimestamp() });
-          } else {
-            await updateDoc(productRef, { stock: (Number(product.stock) || 0) + qtyToRestore, updatedAt: serverTimestamp() });
-          }
-        }
-      }
-
       // Recalculate invoice amounts
       const isPrevBalItem = it => (it.description || "").startsWith("Previous Balance · INV-");
       const invReturnsTotal = customerPayments
@@ -784,12 +765,58 @@ function CustomerDetail({ customer, uid, products, userDoc, onBack, onEdit, onDe
         returnPayload
       ).catch(() => {});
 
+      // ★ Restore stock for returned item (if from inventory)
+      if (productId) {
+        try {
+          const productRef = doc(db, "users", uid, "products", productId);
+          // For inventory products (productId exists), qty is already the unit count - no multiplier
+          const qtyToRestore = Number(qty);
+          
+          // Read fresh product data from Firestore
+          const { getDoc } = await import("firebase/firestore");
+          const productSnap = await getDoc(productRef);
+          
+          if (productSnap.exists()) {
+            const freshProduct = productSnap.data();
+            
+            if (variantId && freshProduct.variants?.length > 0) {
+              // Variant product - restore to specific variant
+              const updatedVariants = freshProduct.variants.map(v => {
+                const varId = v.id || `var_${freshProduct.variants.indexOf(v)}`;
+                if (varId === variantId) {
+                  const currentStock = Number(v.stock) || 0;
+                  const newStock = currentStock + qtyToRestore;
+                  return { ...v, stock: newStock };
+                }
+                return v;
+              });
+              await updateDoc(productRef, { 
+                variants: updatedVariants, 
+                updatedAt: serverTimestamp() 
+              });
+            } else if (!variantId) {
+              // Simple product - restore to main stock
+              const currentStock = Number(freshProduct.stock) || 0;
+              const newStock = currentStock + qtyToRestore;
+              await updateDoc(productRef, {
+                stock: newStock,
+                updatedAt: serverTimestamp(),
+              });
+            }
+          }
+        } catch (err) {
+          console.error('⚠️ Stock restore failed for return:', description, err);
+        }
+      }
+
       // Create return record in payments collection
       await addDoc(collection(db, "users", uid, "payments"), {
         type:          "return",
         returnAmount,
         qty:           Number(qty),
         rate:          Number(rate),
+        productId:     productId || "",          // ✅ Save productId
+        variantId:     variantId || "",          // ✅ Save variantId
         variantLabel:  variantLabel || "",
         variantUnit:   variantUnit  || "",
         variantMult:   retVarMult,
@@ -824,9 +851,25 @@ function CustomerDetail({ customer, uid, products, userDoc, onBack, onEdit, onDe
     
     // ★ Check for non-inventory items (items without productId, only on create)
     if (!editInv) {
+      const isPrevBalItem = it => (it.description || "").startsWith("Previous Balance");
       const nonInvItems = (formData.items || []).filter(it =>
-        it.description && it.description.trim() && !it.productId && it.qty && it.unitPrice
+        it.description && 
+        it.description.trim() && 
+        !it.productId && 
+        !isPrevBalItem(it) && 
+        it.qty && 
+        it.unitPrice
       );
+      
+      console.log('🔍 Non-inventory check:', {
+        totalItems: formData.items?.length,
+        nonInvItems: nonInvItems.map(it => ({ 
+          desc: it.description, 
+          productId: it.productId, 
+          qty: it.qty, 
+          price: it.unitPrice 
+        }))
+      });
       
       if (nonInvItems.length > 0) {
         setNonInventoryDialog({ show: true, items: nonInvItems, costPrices: nonInvItems.map(() => ""), formData });
@@ -1102,28 +1145,47 @@ function CustomerDetail({ customer, uid, products, userDoc, onBack, onEdit, onDe
             returnPayload
           ).catch((err) => console.error("Failed to update global invoice on return:", err));
 
-          // Add stock back for returned item
-          const returnedProduct = products.find(p =>
-            p.name === retData.description || (retData.productId && p.id === retData.productId)
-          );
-          if (returnedProduct) {
-            const qtyBack = Number(retData.qty) || 0;
-            if (retData.variantId && returnedProduct.variants?.length > 0) {
-              const updatedVariants = returnedProduct.variants.map(v => {
-                const varId = v.id || `var_${returnedProduct.variants.indexOf(v)}`;
-                if (varId === retData.variantId) {
-                  return { ...v, stock: (Number(v.stock) || 0) + qtyBack };
+          // ★ Restore stock for returned item (if from inventory) - with fresh Firestore data
+          if (retData.productId) {
+            try {
+              const productRef = doc(db, "users", uid, "products", retData.productId);
+              // For inventory products (productId exists), qty is already the unit count - no multiplier
+              const qtyToRestore = Number(retData.qty);
+              
+              // Read fresh product data from Firestore
+              const { getDoc } = await import("firebase/firestore");
+              const productSnap = await getDoc(productRef);
+              
+              if (productSnap.exists()) {
+                const freshProduct = productSnap.data();
+                
+                if (retData.variantId && freshProduct.variants?.length > 0) {
+                  // Variant product - restore to specific variant
+                  const updatedVariants = freshProduct.variants.map(v => {
+                    const varId = v.id || `var_${freshProduct.variants.indexOf(v)}`;
+                    if (varId === retData.variantId) {
+                      const currentStock = Number(v.stock) || 0;
+                      const newStock = currentStock + qtyToRestore;
+                      return { ...v, stock: newStock };
+                    }
+                    return v;
+                  });
+                  await updateDoc(productRef, { 
+                    variants: updatedVariants, 
+                    updatedAt: serverTimestamp() 
+                  });
+                } else if (!retData.variantId) {
+                  // Simple product - restore to main stock
+                  const currentStock = Number(freshProduct.stock) || 0;
+                  const newStock = currentStock + qtyToRestore;
+                  await updateDoc(productRef, {
+                    stock: newStock,
+                    updatedAt: serverTimestamp(),
+                  });
                 }
-                return v;
-              });
-              await updateDoc(doc(db, "users", uid, "products", returnedProduct.id), {
-                variants: updatedVariants, updatedAt: serverTimestamp(),
-              });
-            } else {
-              await updateDoc(doc(db, "users", uid, "products", returnedProduct.id), {
-                stock: (Number(returnedProduct.stock) || 0) + qtyBack,
-                updatedAt: serverTimestamp(),
-              });
+              }
+            } catch (err) {
+              console.error('⚠️ Stock restore failed for return:', retData.description, err);
             }
           }
 
@@ -1133,6 +1195,8 @@ function CustomerDetail({ customer, uid, products, userDoc, onBack, onEdit, onDe
             returnAmount,
             qty:            Number(retData.qty),
             rate:           Number(retData.rate),
+            productId:      retData.productId     || "",  // ✅ Save productId
+            variantId:      retData.variantId     || "",  // ✅ Save variantId
             variantLabel:   retData.variantLabel  || "",
             variantUnit:    retData.variantUnit   || "",
             variantMult:    retVarMult,
@@ -1417,6 +1481,58 @@ function CustomerDetail({ customer, uid, products, userDoc, onBack, onEdit, onDe
           );
         });
 
+        // ★ Deduct stock for all items in the new invoice
+        // Exclude "Previous Balance" items - they're bookkeeping only, not real products
+        const isPrevBalItem = it => (it.description || "").startsWith("Previous Balance");
+        const itemsToDeduct = (formData.items || []).filter(it => !isPrevBalItem(it));
+        
+        for (const item of itemsToDeduct) {
+          if (!item.productId || !item.qty) continue;
+          
+          try {
+            const productRef = doc(db, "users", uid, "products", item.productId);
+            const qtyToDeduct = Number(item.qty) || 0;
+            
+            // ★ Read fresh data from Firestore to avoid race conditions
+            const { getDoc } = await import("firebase/firestore");
+            const productSnap = await getDoc(productRef);
+            
+            if (!productSnap.exists()) {
+              console.warn('⚠️ Product not found in Firestore:', item.productId);
+              continue;
+            }
+            
+            const freshProduct = productSnap.data();
+            
+            if (item.variantId && freshProduct.variants?.length > 0) {
+              // Variant product - deduct from specific variant
+              const updatedVariants = freshProduct.variants.map(v => {
+                const varId = v.id || `var_${freshProduct.variants.indexOf(v)}`;
+                if (varId === item.variantId) {
+                  const currentStock = Number(v.stock) || 0;
+                  const newStock = Math.max(0, currentStock - qtyToDeduct);
+                  return { ...v, stock: newStock };
+                }
+                return v;
+              });
+              await updateDoc(productRef, { 
+                variants: updatedVariants, 
+                updatedAt: serverTimestamp() 
+              });
+            } else if (!item.variantId) {
+              // Simple product - deduct from main stock
+              const currentStock = Number(freshProduct.stock) || 0;
+              const newStock = Math.max(0, currentStock - qtyToDeduct);
+              await updateDoc(productRef, {
+                stock: newStock,
+                updatedAt: serverTimestamp(),
+              });
+            }
+          } catch (err) {
+            console.error('❌ Stock deduction failed for', item.description, err);
+          }
+        }
+
         // Only show alert if no email will be sent
         const createEmailAddr = formData.email || customer.email;
         if (!createEmailAddr?.trim()) {
@@ -1538,6 +1654,76 @@ function CustomerDetail({ customer, uid, products, userDoc, onBack, onEdit, onDe
   async function handleDeleteInv(id) {
     try {
       const deletedAt = serverTimestamp();
+      
+      // ★ Get invoice data to restore stock
+      const invoice = custInvoices.find(inv => inv.id === id);
+      if (invoice) {
+        // Get all returns for this invoice
+        const invoiceReturns = customerPayments.filter(p => 
+          p.type === "return" && p.invoiceId === id
+        );
+        
+        const isPrevBalItem = it => (it.description || "").startsWith("Previous Balance");
+        const itemsToRestore = (invoice.items || []).filter(it => 
+          !isPrevBalItem(it) && it.productId && it.qty
+        );
+        
+        // Restore stock for all items (minus any returns)
+        for (const item of itemsToRestore) {
+          try {
+            // Calculate how much was actually sold (original qty - returned qty)
+            const returnedQty = invoiceReturns
+              .filter(r => 
+                r.description === item.description &&
+                (r.variantId || '') === (item.variantId || '') &&
+                (r.variantLabel || '') === (item.variantLabel || '')
+              )
+              .reduce((sum, r) => sum + (Number(r.qty) || 0), 0);
+            
+            const qtyToRestore = Math.max(0, (Number(item.qty) || 0) - returnedQty);
+            
+            if (qtyToRestore === 0) continue;
+            
+            const productRef = doc(db, "users", uid, "products", item.productId);
+            
+            // Read fresh product data from Firestore
+            const { getDoc } = await import("firebase/firestore");
+            const productSnap = await getDoc(productRef);
+            
+            if (!productSnap.exists()) continue;
+            
+            const freshProduct = productSnap.data();
+            
+            if (item.variantId && freshProduct.variants?.length > 0) {
+              // Variant product - restore to specific variant
+              const updatedVariants = freshProduct.variants.map(v => {
+                const varId = v.id || `var_${freshProduct.variants.indexOf(v)}`;
+                if (varId === item.variantId) {
+                  const currentStock = Number(v.stock) || 0;
+                  const newStock = currentStock + qtyToRestore;
+                  return { ...v, stock: newStock };
+                }
+                return v;
+              });
+              await updateDoc(productRef, { 
+                variants: updatedVariants, 
+                updatedAt: serverTimestamp() 
+              });
+            } else if (!item.variantId) {
+              // Simple product - restore to main stock
+              const currentStock = Number(freshProduct.stock) || 0;
+              const newStock = currentStock + qtyToRestore;
+              await updateDoc(productRef, {
+                stock: newStock,
+                updatedAt: serverTimestamp(),
+              });
+            }
+          } catch (err) {
+            console.error('⚠️ Stock restore failed for', item.description, err);
+          }
+        }
+      }
+      
       // Soft delete in customer subcollection
       await updateDoc(doc(db, "users", uid, "customers", customer.id, "invoices", id), {
         deleted: true, deletedAt,
@@ -1551,7 +1737,7 @@ function CustomerDetail({ customer, uid, products, userDoc, onBack, onEdit, onDe
         show: true,
         type: "success",
         title: "Invoice Deleted! 🗑️",
-        message: "The invoice has been removed from your records.",
+        message: "Stock has been restored and invoice moved to trash.",
       });
     } catch (err) { 
       setAlert({
@@ -2144,6 +2330,33 @@ function CustomerDetail({ customer, uid, products, userDoc, onBack, onEdit, onDe
       />
     )}
 
+    {/* Saving Invoice Popup */}
+    {savingInv && (
+      <div className="fixed inset-0 z-[70] flex items-center justify-center p-4"
+        style={{ background: "rgba(0,0,0,0.85)", backdropFilter: "blur(8px)" }}>
+        <div className="w-full max-w-sm rounded-2xl p-8 flex flex-col items-center gap-4"
+          style={{ background: "linear-gradient(135deg, #1e293b 0%, #0f172a 100%)", border: "1px solid rgba(251,191,36,0.3)", boxShadow: "0 24px 64px rgba(0,0,0,0.9)" }}>
+          {/* Animated Loader */}
+          <div className="relative w-16 h-16">
+            <div className="absolute inset-0 rounded-full border-4 border-t-amber-400 border-r-transparent border-b-transparent border-l-transparent animate-spin" />
+            <div className="absolute inset-2 rounded-full border-4 border-t-transparent border-r-orange-400 border-b-transparent border-l-transparent animate-spin" style={{ animationDirection: "reverse", animationDuration: "1s" }} />
+          </div>
+          
+          <div className="text-center">
+            <h3 className="text-white font-bold text-lg mb-1">Saving Invoice...</h3>
+            <p className="text-gray-400 text-sm">Please wait, processing your request</p>
+          </div>
+          
+          {/* Progress dots */}
+          <div className="flex gap-2">
+            <div className="w-2 h-2 rounded-full bg-amber-400 animate-pulse" style={{ animationDelay: "0ms" }} />
+            <div className="w-2 h-2 rounded-full bg-amber-400 animate-pulse" style={{ animationDelay: "150ms" }} />
+            <div className="w-2 h-2 rounded-full bg-amber-400 animate-pulse" style={{ animationDelay: "300ms" }} />
+          </div>
+        </div>
+      </div>
+    )}
+
     {/* PDF Modal */}
     {pdfInv && (
       <InvoicePDFModal
@@ -2203,9 +2416,9 @@ function CustomerDetail({ customer, uid, products, userDoc, onBack, onEdit, onDe
       const paymentStatus = maxPayable === 0 ? "Paid" : Number(inv.amountPaid) > 0 ? "Partial" : "Unpaid";
 
       return (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4"
+        <div className="fixed inset-0 z-50 flex items-start justify-center p-3 sm:p-4 overflow-y-auto"
           style={{ background: "rgba(0,0,0,0.8)", backdropFilter: "blur(8px)" }}>
-          <div className="w-full max-w-md rounded-2xl overflow-hidden"
+          <div className="w-full max-w-md my-3 sm:my-6 rounded-2xl overflow-hidden"
             style={{ background: "#0d1117", border: "1px solid rgba(52,211,153,0.3)", boxShadow: "0 24px 64px rgba(0,0,0,0.6)" }}>
 
             {/* Header */}
@@ -2336,29 +2549,95 @@ function CustomerDetail({ customer, uid, products, userDoc, onBack, onEdit, onDe
       );
     })()}
 
+    {/* Saving Payment Popup */}
+    {savingPay && (
+      <div className="fixed inset-0 z-[70] flex items-center justify-center p-4"
+        style={{ background: "rgba(0,0,0,0.85)", backdropFilter: "blur(8px)" }}>
+        <div className="w-full max-w-sm rounded-2xl p-8 flex flex-col items-center gap-4"
+          style={{ background: "linear-gradient(135deg, #1e293b 0%, #0f172a 100%)", border: "1px solid rgba(52,211,153,0.3)", boxShadow: "0 24px 64px rgba(0,0,0,0.9)" }}>
+          {/* Animated Loader */}
+          <div className="relative w-16 h-16">
+            <div className="absolute inset-0 rounded-full border-4 border-t-green-400 border-r-transparent border-b-transparent border-l-transparent animate-spin" />
+            <div className="absolute inset-2 rounded-full border-4 border-t-transparent border-r-emerald-400 border-b-transparent border-l-transparent animate-spin" style={{ animationDirection: "reverse", animationDuration: "1s" }} />
+          </div>
+          
+          <div className="text-center">
+            <h3 className="text-white font-bold text-lg mb-1">Processing Payment...</h3>
+            <p className="text-gray-400 text-sm">Please wait, recording your payment</p>
+          </div>
+          
+          {/* Progress dots */}
+          <div className="flex gap-2">
+            <div className="w-2 h-2 rounded-full bg-green-400 animate-pulse" style={{ animationDelay: "0ms" }} />
+            <div className="w-2 h-2 rounded-full bg-green-400 animate-pulse" style={{ animationDelay: "150ms" }} />
+            <div className="w-2 h-2 rounded-full bg-green-400 animate-pulse" style={{ animationDelay: "300ms" }} />
+          </div>
+        </div>
+      </div>
+    )}
+
     {/* ── Quick Return Modal ── */}
     {returnTarget && (() => {
       const inv = returnTarget;
       const num = inv.id.slice(-4).toUpperCase();
-      const isPrevBalItem = it => (it.description || "").startsWith("Previous Balance · INV-");
-      const realItemsList = (inv.items || []).filter(it => it.description && !isPrevBalItem(it));
+      // Check for previous balance items - both old and new formats
+      const isPrevBalItem = it => {
+        const desc = (it.description || "").trim();
+        return desc.startsWith("Previous Balance · INV-") || 
+               desc.startsWith("Previous Balance · CUS-INV-") ||
+               desc.startsWith("Previous Balance");
+      };
+      
+      // Get unique items only (no duplicates, no previous balance)
+      const allRealItems = (inv.items || []).filter(it => it.description && !isPrevBalItem(it));
+      const uniqueItems = [];
+      const seen = new Set();
+      
+      allRealItems.forEach(item => {
+        // Create unique key: description + variantLabel (or variantId if available)
+        const uniqueKey = `${item.description}|${item.variantLabel || item.variantId || 'no-variant'}`;
+        if (!seen.has(uniqueKey)) {
+          seen.add(uniqueKey);
+          uniqueItems.push(item);
+        }
+      });
+      
+      const realItemsList = uniqueItems;
 
       function getMaxQtyForItem(it) {
+        // Match by description AND variant (if exists)
         const alreadyReturned = customerPayments
-          .filter(p => p.type === "return" && p.invoiceId === inv.id && p.description === it.description)
+          .filter(p => 
+            p.type === "return" && 
+            p.invoiceId === inv.id && 
+            p.description === it.description &&
+            (p.variantLabel || '') === (it.variantLabel || '') &&
+            (p.variantId || '') === (it.variantId || '')
+          )
           .reduce((s, p) => s + (Number(p.qty) || 0), 0);
-        return Math.max(0, (Number(it.qty) || 0) - alreadyReturned);
+        
+        // Find ALL matching items in invoice (same product + variant)
+        const matchingItems = allRealItems.filter(invItem =>
+          invItem.description === it.description &&
+          (invItem.variantLabel || '') === (it.variantLabel || '') &&
+          (invItem.variantId || '') === (it.variantId || '')
+        );
+        
+        const totalQty = matchingItems.reduce((sum, invItem) => sum + (Number(invItem.qty) || 0), 0);
+        return Math.max(0, totalQty - alreadyReturned);
       }
 
       const retVarMult  = (!returnForm.productId && returnForm.variantLabel && parseFloat(returnForm.variantLabel) > 0)
         ? parseFloat(returnForm.variantLabel) : 1;
       const returnTotal = (Number(returnForm.qty) || 0) * retVarMult * (Number(returnForm.rate) || 0);
-      const canSave     = returnForm.description && Number(returnForm.qty) > 0 && Number(returnForm.rate) > 0;
+      // Check if selected item is a previous balance item - if yes, don't allow return
+      const isSelectedPrevBal = returnForm.description && isPrevBalItem({ description: returnForm.description });
+      const canSave     = returnForm.description && Number(returnForm.qty) > 0 && Number(returnForm.rate) > 0 && !isSelectedPrevBal;
 
       return (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4"
+        <div className="fixed inset-0 z-50 flex items-start justify-center p-3 sm:p-4 overflow-y-auto"
           style={{ background: "rgba(0,0,0,0.8)", backdropFilter: "blur(8px)" }}>
-          <div className="w-full max-w-md rounded-2xl overflow-hidden"
+          <div className="w-full max-w-md my-3 sm:my-6 rounded-2xl overflow-hidden"
             style={{ background: "#0d1117", border: "1px solid rgba(248,113,113,0.3)", boxShadow: "0 24px 64px rgba(0,0,0,0.6)" }}>
 
             {/* Header */}
@@ -2384,29 +2663,40 @@ function CustomerDetail({ customer, uid, products, userDoc, onBack, onEdit, onDe
                   <div className="flex flex-wrap gap-2">
                     {realItemsList.map((it, idx) => {
                       const mq = getMaxQtyForItem(it);
-                      const sel = returnForm.description === it.description;
+                      // Use the same isPrevBalItem function that filters the list
+                      const isPrevBal = isPrevBalItem(it);
+                      // Match by description AND variant
+                      const sel = returnForm.description === it.description &&
+                                  (returnForm.variantLabel || '') === (it.variantLabel || '') &&
+                                  (returnForm.variantId || '') === (it.variantId || '');
                       return (
                         <button key={idx} type="button"
-                          disabled={mq === 0}
-                          onClick={() => setReturnForm(f => ({
-                            ...f,
-                            description: it.description,
-                            qty: mq > 0 ? String(mq) : "",
-                            rate: it.unitPrice || "",
-                            productId: it.productId || "",
-                            variantId: it.variantId || "",
-                            variantLabel: it.variantLabel || "",
-                            variantUnit: it.variantUnit || "",
-                            maxQty: mq,
-                          }))}
+                          disabled={mq === 0 || isPrevBal}
+                          onClick={() => {
+                            if (isPrevBal) return; // Extra safety check
+                            setReturnForm(f => ({
+                              ...f,
+                              description: it.description,
+                              qty: mq > 0 ? String(mq) : "",
+                              rate: it.unitPrice || "",
+                              productId: it.productId || "",
+                              variantId: it.variantId || "",
+                              variantLabel: it.variantLabel || "",
+                              variantUnit: it.variantUnit || "",
+                              maxQty: mq,
+                            }));
+                          }}
                           className="px-3 py-1.5 rounded-xl text-xs font-semibold transition-all"
                           style={{
-                            background: sel ? "rgba(248,113,113,0.15)" : "rgba(255,255,255,0.04)",
-                            border: `1px solid ${sel ? "rgba(248,113,113,0.4)" : "rgba(255,255,255,0.08)"}`,
-                            color: mq === 0 ? "#4b5563" : sel ? "#f87171" : "#9ca3af",
-                            cursor: mq === 0 ? "not-allowed" : "pointer",
+                            background: isPrevBal ? "rgba(107,114,128,0.1)" : sel ? "rgba(248,113,113,0.15)" : "rgba(255,255,255,0.04)",
+                            border: `1px solid ${isPrevBal ? "rgba(107,114,128,0.2)" : sel ? "rgba(248,113,113,0.4)" : "rgba(255,255,255,0.08)"}`,
+                            color: isPrevBal || mq === 0 ? "#4b5563" : sel ? "#f87171" : "#9ca3af",
+                            cursor: (mq === 0 || isPrevBal) ? "not-allowed" : "pointer",
+                            opacity: isPrevBal ? 0.5 : 1,
                           }}>
-                          {it.description} {mq === 0 ? "(fully returned)" : `(max ${mq})`}
+                          {it.description}
+                          {it.variantLabel && <span className="text-[10px] opacity-70"> · {it.variantLabel}</span>}
+                          {isPrevBal ? " (cannot return)" : mq === 0 ? " (fully returned)" : ` (max ${mq})`}
                         </button>
                       );
                     })}
@@ -2417,11 +2707,14 @@ function CustomerDetail({ customer, uid, products, userDoc, onBack, onEdit, onDe
               {/* Selected item info */}
               {returnForm.description && (
                 <div className="rounded-xl px-4 py-3"
-                  style={{ background: "rgba(255,255,255,0.03)", border: "1px solid rgba(255,255,255,0.08)" }}>
+                  style={{ background: isSelectedPrevBal ? "rgba(239,68,68,0.08)" : "rgba(255,255,255,0.03)", border: `1px solid ${isSelectedPrevBal ? "rgba(239,68,68,0.3)" : "rgba(255,255,255,0.08)"}` }}>
                   <p className="text-[10px] font-bold uppercase tracking-widest text-gray-500 mb-1">Selected Item</p>
                   <p className="text-white text-sm font-semibold">{returnForm.description}</p>
                   {returnForm.variantLabel && (
                     <p className="text-gray-400 text-xs">Variant: {returnForm.variantLabel} {returnForm.variantUnit}</p>
+                  )}
+                  {isSelectedPrevBal && (
+                    <p className="text-red-400 text-xs font-bold mt-2">⚠️ Previous Balance cannot be returned</p>
                   )}
                 </div>
               )}
@@ -2434,20 +2727,22 @@ function CustomerDetail({ customer, uid, products, userDoc, onBack, onEdit, onDe
                   </label>
                   <input type="number" inputMode="decimal" min="1" max={returnForm.maxQty} placeholder="0"
                     value={returnForm.qty}
+                    disabled={isSelectedPrevBal}
                     onChange={e => {
                       const v = Number(e.target.value) || 0;
                       if (v <= returnForm.maxQty) setReturnForm(f => ({ ...f, qty: e.target.value }));
                     }}
                     className="w-full rounded-xl text-white text-sm outline-none px-3 py-2.5 text-right font-bold"
-                    style={{ background: "rgba(248,113,113,0.05)", border: "1.5px solid rgba(248,113,113,0.2)" }} />
+                    style={{ background: "rgba(248,113,113,0.05)", border: "1.5px solid rgba(248,113,113,0.2)", opacity: isSelectedPrevBal ? 0.5 : 1, cursor: isSelectedPrevBal ? "not-allowed" : "text" }} />
                 </div>
                 <div className="flex-1">
                   <label className="block text-[10px] font-bold uppercase tracking-widest text-gray-500 mb-1.5">Rate (Rs.)</label>
                   <input type="number" inputMode="decimal" min="0" placeholder="0"
                     value={returnForm.rate}
+                    disabled={isSelectedPrevBal}
                     onChange={e => setReturnForm(f => ({ ...f, rate: e.target.value }))}
                     className="w-full rounded-xl text-white text-sm outline-none px-3 py-2.5 text-right font-bold"
-                    style={{ background: "rgba(248,113,113,0.05)", border: "1.5px solid rgba(248,113,113,0.2)" }} />
+                    style={{ background: "rgba(248,113,113,0.05)", border: "1.5px solid rgba(248,113,113,0.2)", opacity: isSelectedPrevBal ? 0.5 : 1, cursor: isSelectedPrevBal ? "not-allowed" : "text" }} />
                 </div>
               </div>
 
@@ -2485,6 +2780,60 @@ function CustomerDetail({ customer, uid, products, userDoc, onBack, onEdit, onDe
         </div>
       );
     })()}
+
+    {/* Saving Return Popup */}
+    {savingReturn && (
+      <div className="fixed inset-0 z-[70] flex items-center justify-center p-4"
+        style={{ background: "rgba(0,0,0,0.85)", backdropFilter: "blur(8px)" }}>
+        <div className="w-full max-w-sm rounded-2xl p-8 flex flex-col items-center gap-4"
+          style={{ background: "linear-gradient(135deg, #1e293b 0%, #0f172a 100%)", border: "1px solid rgba(248,113,113,0.3)", boxShadow: "0 24px 64px rgba(0,0,0,0.9)" }}>
+          {/* Animated Loader */}
+          <div className="relative w-16 h-16">
+            <div className="absolute inset-0 rounded-full border-4 border-t-red-400 border-r-transparent border-b-transparent border-l-transparent animate-spin" />
+            <div className="absolute inset-2 rounded-full border-4 border-t-transparent border-r-orange-400 border-b-transparent border-l-transparent animate-spin" style={{ animationDirection: "reverse", animationDuration: "1s" }} />
+          </div>
+          
+          <div className="text-center">
+            <h3 className="text-white font-bold text-lg mb-1">Recording Return...</h3>
+            <p className="text-gray-400 text-sm">Please wait, processing goods return</p>
+          </div>
+          
+          {/* Progress dots */}
+          <div className="flex gap-2">
+            <div className="w-2 h-2 rounded-full bg-red-400 animate-pulse" style={{ animationDelay: "0ms" }} />
+            <div className="w-2 h-2 rounded-full bg-red-400 animate-pulse" style={{ animationDelay: "150ms" }} />
+            <div className="w-2 h-2 rounded-full bg-red-400 animate-pulse" style={{ animationDelay: "300ms" }} />
+          </div>
+        </div>
+      </div>
+    )}
+
+    {/* Saving Add Sell Popup */}
+    {savingSell && (
+      <div className="fixed inset-0 z-[70] flex items-center justify-center p-4"
+        style={{ background: "rgba(0,0,0,0.85)", backdropFilter: "blur(8px)" }}>
+        <div className="w-full max-w-sm rounded-2xl p-8 flex flex-col items-center gap-4"
+          style={{ background: "linear-gradient(135deg, #1e293b 0%, #0f172a 100%)", border: "1px solid rgba(245,158,11,0.3)", boxShadow: "0 24px 64px rgba(0,0,0,0.9)" }}>
+          {/* Animated Loader */}
+          <div className="relative w-16 h-16">
+            <div className="absolute inset-0 rounded-full border-4 border-t-amber-400 border-r-transparent border-b-transparent border-l-transparent animate-spin" />
+            <div className="absolute inset-2 rounded-full border-4 border-t-transparent border-r-orange-400 border-b-transparent border-l-transparent animate-spin" style={{ animationDirection: "reverse", animationDuration: "1s" }} />
+          </div>
+          
+          <div className="text-center">
+            <h3 className="text-white font-bold text-lg mb-1">Adding Sale...</h3>
+            <p className="text-gray-400 text-sm">Please wait, recording your sale</p>
+          </div>
+          
+          {/* Progress dots */}
+          <div className="flex gap-2">
+            <div className="w-2 h-2 rounded-full bg-amber-400 animate-pulse" style={{ animationDelay: "0ms" }} />
+            <div className="w-2 h-2 rounded-full bg-amber-400 animate-pulse" style={{ animationDelay: "150ms" }} />
+            <div className="w-2 h-2 rounded-full bg-amber-400 animate-pulse" style={{ animationDelay: "300ms" }} />
+          </div>
+        </div>
+      </div>
+    )}
 
     {/* ★ Customer Activity History Modal */}
     {showHistoryModal && (

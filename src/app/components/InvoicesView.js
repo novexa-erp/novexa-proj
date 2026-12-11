@@ -845,7 +845,10 @@ export default function InvoicesView({ uid, invoices, loading, products = [], lo
     if (!inv) { setDeleteConf(null); return; }
 
     try {
-      // 1. Restore stock for every item in the invoice
+      // Get all returns for this invoice from _pastReturns
+      const pastReturns = Array.isArray(inv._pastReturns) ? inv._pastReturns : [];
+      
+      // 1. Restore stock for every item in the invoice (minus any returns)
       for (const item of (inv.items || [])) {
         const isPrevBal = (item.description || "").startsWith("Previous Balance · INV-");
         if (isPrevBal || !item.productId || !item.qty) continue;
@@ -853,21 +856,37 @@ export default function InvoicesView({ uid, invoices, loading, products = [], lo
         const product = products.find(p => p.id === item.productId);
         if (!product) continue;
 
-        const qtyToRestore = Number(item.qty) || 0;
+        // Calculate how much was actually sold (original qty - returned qty)
+        const returnedQty = pastReturns
+          .filter(r => 
+            r.description === item.description &&
+            (r.variantId || '') === (item.variantId || '') &&
+            (r.variantLabel || '') === (item.variantLabel || '')
+          )
+          .reduce((sum, r) => sum + (Number(r.qty) || 0), 0);
+        
+        const qtyToRestore = Math.max(0, (Number(item.qty) || 0) - returnedQty);
+        
+        if (qtyToRestore === 0) continue;
+        
         const productRef = doc(db, "users", uid, "products", item.productId);
 
         if (item.variantId && product.variants?.length > 0) {
           const updatedVariants = product.variants.map((v, vIdx) => {
             const varId = v.id || `var_${vIdx}`;
             if (varId === item.variantId) {
-              return { ...v, stock: (Number(v.stock) || 0) + qtyToRestore };
+              const currentStock = Number(v.stock) || 0;
+              const newStock = currentStock + qtyToRestore;
+              return { ...v, stock: newStock };
             }
             return v;
           });
           await updateDoc(productRef, { variants: updatedVariants, updatedAt: serverTimestamp() });
         } else {
+          const currentStock = Number(product.stock) || 0;
+          const newStock = currentStock + qtyToRestore;
           await updateDoc(productRef, {
-            stock: (Number(product.stock) || 0) + qtyToRestore,
+            stock: newStock,
             updatedAt: serverTimestamp(),
           });
         }
@@ -1589,7 +1608,13 @@ export default function InvoicesView({ uid, invoices, loading, products = [], lo
         const inv        = returnTarget;
         const num        = inv.id.slice(-4).toUpperCase();
         const pastReturns = inv._pastReturns || [];
-        const isPrevBalItem = it => (it.description || "").startsWith("Previous Balance · INV-");
+        // Check for previous balance items - both old and new formats
+        const isPrevBalItem = it => {
+          const desc = (it.description || "").trim();
+          return desc.startsWith("Previous Balance · INV-") || 
+                 desc.startsWith("Previous Balance · CUS-INV-") ||
+                 desc.startsWith("Previous Balance");
+        };
         const realItems  = (inv.items || []).filter(it => it.description && !isPrevBalItem(it));
 
         function getMaxQty(it) {
@@ -1600,7 +1625,9 @@ export default function InvoicesView({ uid, invoices, loading, products = [], lo
         const retVarMult   = (!returnForm.productId && returnForm.variantLabel && parseFloat(returnForm.variantLabel) > 0)
           ? parseFloat(returnForm.variantLabel) : 1;
         const returnTotal  = (Number(returnForm.qty) || 0) * retVarMult * (Number(returnForm.rate) || 0);
-        const canSave      = returnForm.description && Number(returnForm.qty) > 0 && Number(returnForm.rate) > 0;
+        // Check if selected item is a previous balance item - if yes, don't allow return
+        const isSelectedPrevBal = returnForm.description && isPrevBalItem({ description: returnForm.description });
+        const canSave      = returnForm.description && Number(returnForm.qty) > 0 && Number(returnForm.rate) > 0 && !isSelectedPrevBal;
 
         return (
           <div className="fixed inset-0 z-50 flex items-center justify-center p-4"
@@ -1633,11 +1660,12 @@ export default function InvoicesView({ uid, invoices, loading, products = [], lo
                     {realItems.map((it, i) => {
                       const maxQ      = getMaxQty(it);
                       const isSelected = returnForm.description === it.description;
-                      const exhausted  = maxQ <= 0;
+                      const isPrevBal = isPrevBalItem(it);
+                      const exhausted  = maxQ <= 0 || isPrevBal;
                       return (
                         <button key={i} type="button" disabled={exhausted}
                           onClick={() => {
-                            if (exhausted) return;
+                            if (exhausted || isPrevBal) return;
                             setReturnForm({
                               description:  it.description,
                               qty:          maxQ > 0 ? String(maxQ) : "",
@@ -1660,7 +1688,7 @@ export default function InvoicesView({ uid, invoices, loading, products = [], lo
                           {it.description}
                           {it.variantLabel && <span style={{ color: "#6b7280" }}> · {it.variantLabel}</span>}
                           <span className="ml-1 font-bold" style={{ color: exhausted ? "#4b5563" : "#34d399" }}>
-                            ({exhausted ? "fully returned" : `max ${maxQ}`})
+                            ({isPrevBal ? "cannot return" : exhausted ? "fully returned" : `max ${maxQ}`})
                           </span>
                         </button>
                       );
@@ -1671,6 +1699,15 @@ export default function InvoicesView({ uid, invoices, loading, products = [], lo
                 {/* Qty + Rate inputs */}
                 {returnForm.description && (
                   <>
+                    {/* Warning if previous balance selected */}
+                    {isSelectedPrevBal && (
+                      <div className="rounded-xl px-4 py-3"
+                        style={{ background: "rgba(239,68,68,0.08)", border: "1px solid rgba(239,68,68,0.3)" }}>
+                        <p className="text-red-400 text-xs font-bold">⚠️ Previous Balance cannot be returned</p>
+                        <p className="text-gray-400 text-[10px] mt-1">Please select a different item from the list above.</p>
+                      </div>
+                    )}
+                    
                     <div className="grid grid-cols-2 gap-3">
                       <div>
                         <label className="block text-[10px] font-bold uppercase tracking-widest text-gray-500 mb-1.5">
@@ -1679,13 +1716,14 @@ export default function InvoicesView({ uid, invoices, loading, products = [], lo
                         </label>
                         <input type="number" inputMode="numeric" min="1" max={returnForm.maxQty || undefined}
                           placeholder="Qty" value={returnForm.qty}
+                          disabled={isSelectedPrevBal}
                           onChange={e => {
                             const v = Number(e.target.value);
                             const capped = returnForm.maxQty > 0 ? Math.min(v, returnForm.maxQty) : v;
                             setReturnForm(p => ({ ...p, qty: String(capped > 0 ? capped : e.target.value) }));
                           }}
                           className="w-full rounded-xl text-white text-sm outline-none px-3 py-2.5 text-center font-bold"
-                          style={{ background: "rgba(248,113,113,0.05)", border: "1.5px solid rgba(248,113,113,0.3)" }} />
+                          style={{ background: "rgba(248,113,113,0.05)", border: "1.5px solid rgba(248,113,113,0.3)", opacity: isSelectedPrevBal ? 0.5 : 1, cursor: isSelectedPrevBal ? "not-allowed" : "text" }} />
                       </div>
                       <div>
                         <label className="block text-[10px] font-bold uppercase tracking-widest text-gray-500 mb-1.5">
@@ -1693,9 +1731,10 @@ export default function InvoicesView({ uid, invoices, loading, products = [], lo
                         </label>
                         <input type="number" inputMode="decimal" min="0"
                           placeholder="Rate" value={returnForm.rate}
+                          disabled={isSelectedPrevBal}
                           onChange={e => setReturnForm(p => ({ ...p, rate: e.target.value }))}
                           className="w-full rounded-xl text-white text-sm outline-none px-3 py-2.5 text-right font-bold"
-                          style={{ background: "rgba(248,113,113,0.05)", border: "1.5px solid rgba(248,113,113,0.3)" }} />
+                          style={{ background: "rgba(248,113,113,0.05)", border: "1.5px solid rgba(248,113,113,0.3)", opacity: isSelectedPrevBal ? 0.5 : 1, cursor: isSelectedPrevBal ? "not-allowed" : "text" }} />
                       </div>
                     </div>
 

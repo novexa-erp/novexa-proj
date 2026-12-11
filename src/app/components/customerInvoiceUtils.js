@@ -70,7 +70,9 @@ export function getInvoiceBaseAmount(invoice, payments = [], getItemMultiplier =
     ? productsSubtotal * (Number(invoice.discountValue) || 0) / 100
     : Math.min(Number(invoice.discountValue) || 0, productsSubtotal);
 
-  return previousBalance + Math.max(0, productsSubtotal - discount);
+  // Return only actual sold items amount (exclude previous balance)
+  // Previous balance is tracked separately for balance calculation but not for revenue
+  return Math.max(0, productsSubtotal - discount);
 }
 
 export function getInvoicePurchaseTotal(invoiceId, payments = []) {
